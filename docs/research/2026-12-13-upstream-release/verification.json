@@ -1,0 +1,280 @@
+{
+  "upstream": "7ea6cb73e4a7b2b0ea092f5a720f3c7dcb9340c9",
+  "application": "8ffeceda142d0a5c17700001de850acfd8ba1a8f",
+  "testRevision": "331a3f75728d5ca395d93e114c95f2bd2be017d3",
+  "node": "v24.22.2",
+  "image": "sha256:62cb368d86f30072da0df9342436f03b62bdf2c515a56aaf3b81e2c6701ddc93",
+  "observedUtc": "2026-12-12T18:55:12.990824+00:00",
+  "containerRestarts": {
+    "api": 0,
+    "web": 0,
+    "worker": 0
+  },
+  "backendFullRun": {
+    "tests": 1619,
+    "pass": 1580,
+    "fail": 1,
+    "cancelled": 0,
+    "skipped": 38,
+    "todo": 0
+  },
+  "fullRunFailure": "ActiveEditorialIndex 10000 facts P95 100.37 ms, limit < 100 ms",
+  "isolatedWorkerPerformanceFile": {
+    "tests": 28,
+    "pass": 28,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0
+  },
+  "isolatedTimingRuns": [
+    {
+      "p50_ms": 27.594,
+      "p95_ms": 69.514
+    },
+    {
+      "p50_ms": 31.642,
+      "p95_ms": 44.135
+    },
+    {
+      "p50_ms": 21.55,
+      "p95_ms": 24.516
+    },
+    {
+      "p50_ms": 32.806,
+      "p95_ms": 40.451
+    },
+    {
+      "p50_ms": 24.943,
+      "p95_ms": 45.257
+    }
+  ],
+  "nonRootBackupFile": {
+    "tests": 15,
+    "pass": 15,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0
+  },
+  "web": {
+    "tests": 131,
+    "pass": 125,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 6,
+    "todo": 0
+  },
+  "baselineRows": {
+    "analyses": 15188,
+    "articles": 14907,
+    "btc_usd_quotes": 19868,
+    "publications": 13917,
+    "receipt_attempts": 88273,
+    "reports": 80
+  },
+  "publicationSets": [
+    {
+      "name": "public",
+      "before": 9631,
+      "after": 9631,
+      "identityHashPreserved": true
+    },
+    {
+      "name": "eligible",
+      "before": 10055,
+      "after": 10055,
+      "identityHashPreserved": true
+    },
+    {
+      "name": "selected",
+      "before": 878,
+      "after": 878,
+      "identityHashPreserved": true
+    },
+    {
+      "name": "listed",
+      "before": 9630,
+      "after": 9630,
+      "identityHashPreserved": true
+    },
+    {
+      "name": "selected_public_released",
+      "before": 878,
+      "after": 878,
+      "identityHashPreserved": true
+    },
+    {
+      "name": "seated_public_released",
+      "before": 716,
+      "after": 716,
+      "identityHashPreserved": true
+    },
+    {
+      "name": "selected_state_in_set",
+      "before": 716,
+      "after": 716,
+      "identityHashPreserved": true
+    }
+  ],
+  "archiveTables": 10,
+  "originalDbReadOnly": true,
+  "originalQuoteBindings": 12237,
+  "originalUnknownReceipts": 21,
+  "productionMigrations": [
+    85,
+    180
+  ],
+  "backupRestored": true,
+  "runtimeEnvironmentPreserved": true,
+  "backupTimer": "active",
+  "smoke": {
+    "local": 30,
+    "public": 30,
+    "independentPublic": 30
+  },
+  "runtime": {
+    "migrationCount": 180,
+    "heartbeatAgeSeconds": 4,
+    "heartbeatRelease": "8ffeceda142d0a5c17700001de850acfd8ba1a8f",
+    "startedAt": "2026-12-12T18:50:59.831Z",
+    "jobsSinceStart": [
+      {
+        "job": "content.sweep",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "content.translate",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "hot.rank",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "market.btc-usd",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "ops.alerts",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "seo.baidu-push",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "seo.indexnow",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "sources.adapt-intervals",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "sources.schedule",
+        "status": "ok",
+        "count": 2
+      }
+    ],
+    "moneyPolicy": {
+      "enabled": false,
+      "dayLimitCny": 9.0,
+      "rollingLimitCny": 9.0
+    },
+    "sources": {
+      "total": 110,
+      "enabled": 80,
+      "siteFulltext": 0,
+      "syndicateFulltext": 0
+    },
+    "newQuotes": 1,
+    "latestQuote": "2026-12-12T18:54:59.149+00:00",
+    "newRequests": 0,
+    "newUnknown": 0,
+    "unknownAttempts": 21,
+    "unknownReceipts": 21,
+    "newArticles": 0,
+    "newBindings": 0,
+    "archiveTables": 10,
+    "dbReadOnly": "off"
+  },
+  "fullPublicMcp": true,
+  "publicQuoteCheck": {
+    "release": "8ffeceda142d0a5c17700001de850acfd8ba1a8f",
+    "publicTimestamp": "2026-12-12T18:54:59.149Z",
+    "ingested": "2026-12-12T18:55:00.179Z",
+    "bothEndpointsMatch": true,
+    "homeMatches": true,
+    "adminGuestStatus": 401,
+    "topicAvailable": true
+  },
+  "productionBrowser": {
+    "desktop": [
+      1440,
+      900
+    ],
+    "mobileViewport": [
+      390,
+      844
+    ],
+    "checks": [
+      "release",
+      "market",
+      "prediction filter click",
+      "open article",
+      "ingestion price",
+      "admin sign-in form",
+      "width"
+    ],
+    "physicalPhone": false,
+    "productionPasswordLogin": false
+  },
+  "operationalComparison": {
+    "sourceIdentityDifference": 0,
+    "comparedSourcePolicyDifference": 0,
+    "unknownReceiptIdentityDifference": 0,
+    "pollIntervalsMinutes": [
+      {
+        "from": 60,
+        "to": 10,
+        "count": 28
+      },
+      {
+        "from": 60,
+        "to": 1440,
+        "count": 10
+      },
+      {
+        "from": 60,
+        "to": 180,
+        "count": 1
+      },
+      {
+        "from": 34,
+        "to": 35,
+        "count": 1
+      },
+      {
+        "from": 48,
+        "to": 49,
+        "count": 1
+      },
+      {
+        "from": 59,
+        "to": 60,
+        "count": 1
+      }
+    ],
+    "sourceFetchJobsCompleted": 11
+  },
+  "workerStartedNewArticles": false
+}
