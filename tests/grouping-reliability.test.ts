@@ -5,6 +5,7 @@ import { embeddingsStub, gate, pointModels, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { upsertMaterial } from "@aihot/backend/content/materials";
@@ -106,7 +107,10 @@ async function post(suffix: string, history = false) {
   return articleId;
 }
 
+const previousAgeHours = config.contentMaxAgeHours;
 before(async () => {
+  // The shared test setup disables the age limit. Exercise recovery with the 9BTC production window.
+  config.contentMaxAgeHours = 48;
   await sql`INSERT INTO sources (id,name,kind,tier,participation_mode,next_fetch_at) VALUES (${sourceId},'Group reliability','rss','T1','editorial','2100-01-01'),
     (${signalSource},'Group reliability signal','rss','T2','hot_signal','2100-01-01')`;
   const id = await report("root", { publishedAt: new Date(Date.now() - 60_000), root: true });
@@ -116,7 +120,7 @@ before(async () => {
   await sql`INSERT INTO fact_articles (fact_id,article_id,role) VALUES (${factId},${id},'primary')`;
   await groupArticle(id);
 });
-after(async () => { await provider.close(); await embeddings.close(); await stopBoss(); await closeDb(); });
+after(async () => { config.contentMaxAgeHours = previousAgeHours; await provider.close(); await embeddings.close(); await stopBoss(); await closeDb(); });
 
 test("missing and invalid identity or value answers cannot silently assert unrelated or approved", () => {
   assert.equal(GraySchema.safeParse({}).success, false);
