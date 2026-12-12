@@ -4,41 +4,34 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { FIRST_ONLINE_MIGRATION, migrationDataPlacementViolations, migrationPlan } from "./migration-safety.ts";
+import { MIGRATION_HISTORY_BASE } from "../site/migration-history.ts";
 
 const isEngineMigration = (file: string) => /^database\/migrations\/[^/]+\.sql$/.test(file);
 const isModuleMigration = (file: string) => /^modules\/[^/]+\/migrations\/[^/]+\.sql$/.test(file);
 const isMigration = (file: string) => isEngineMigration(file) || isModuleMigration(file);
 
-export function checkMigrations(root: string, base: string): string[] {
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-  const before = new Set(git("ls-tree", "-r", "--name-only", base).split("\n").filter(isMigration));
-  const current = git("ls-files", "--cached", "--others", "--exclude-standard").split("\n").filter((file) => isMigration(file) && existsSync(path.join(root, file)));
-  const currentModuleByName = new Map<string, string>();
-  for (const file of current) {
-    if (isModuleMigration(file)) currentModuleByName.set(path.basename(file), file);
+export function checkMigrations(root: string, base: string, historyBase?: string): string[] {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe", maxBuffer: 16 * 1024 * 1024 });
+  if (historyBase) {
+    try { git("merge-base", "--is-ancestor", historyBase, "HEAD"); }
+    catch { return ["migration history base must be an available ancestor of HEAD"]; }
   }
+  const baselines = [...new Set([base, ...(historyBase ? [historyBase] : [])])];
+  const before = new Set<string>();
   const problems: string[] = [];
-  const priorModuleNames = new Set<string>();
-  for (const file of before) {
-    if (isEngineMigration(file)) {
-      if (!existsSync(path.join(root, file)) || readFileSync(path.join(root, file), "utf8") !== git("show", `${base}:${file}`)) {
-        problems.push(`${file}: deployed migrations are immutable; add a new migration`);
-      }
-      continue;
-    }
-    const name = path.basename(file);
-    priorModuleNames.add(name);
-    const target = existsSync(path.join(root, file)) ? file : currentModuleByName.get(name);
-    if (!target || readFileSync(path.join(root, target), "utf8") !== git("show", `${base}:${file}`)) {
-      problems.push(`${file}: deployed migrations are immutable; add a new migration`);
+  for (const ref of baselines) {
+    for (const file of git("ls-tree", "-r", "--name-only", ref).split("\n").filter(isMigration)) {
+      before.add(file);
+      if (!existsSync(path.join(root, file)) || readFileSync(path.join(root, file), "utf8") !== git("show", `${ref}:${file}`)) problems.push(`${file}: deployed migrations are immutable; add a new migration`);
     }
   }
+  const current = git("ls-files", "--cached", "--others", "--exclude-standard").split("\n").filter((file) => isMigration(file) && existsSync(path.join(root, file)));
   const names = new Set<string>();
   for (const file of current) {
     const name = path.basename(file);
     if (names.has(name)) problems.push(`${file}: two migrations are named ${name}`);
     names.add(name);
-    if (before.has(file) || (isModuleMigration(file) && priorModuleNames.has(name))) continue;
+    if (before.has(file)) continue;
     if (!/^\d{4}_[a-z0-9_]+\.sql$/.test(name) || Number(name.slice(0, 4)) < FIRST_ONLINE_MIGRATION) {
       problems.push(`${file}: new migrations start at ${String(FIRST_ONLINE_MIGRATION).padStart(4, "0")} and use NNNN_name.sql`);
       continue;
@@ -53,7 +46,7 @@ export function checkMigrations(root: string, base: string): string[] {
 
 if (import.meta.main) {
   const { values } = parseArgs({ options: { base: { type: "string", default: "HEAD" } } });
-  const problems = checkMigrations(path.resolve(import.meta.dirname, ".."), values.base!);
+  const problems = checkMigrations(path.resolve(import.meta.dirname, ".."), values.base!, MIGRATION_HISTORY_BASE);
   if (problems.length) { console.error(problems.join("\n")); process.exitCode = 1; }
   else console.log("migration history and online safety checked");
 }

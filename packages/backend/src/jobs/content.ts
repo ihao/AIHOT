@@ -12,7 +12,8 @@ import { analyzeArticle } from "../editorial/analyze.ts";
 import { translateEnglishDemand } from "../editorial/english.ts";
 import { ANALYSIS_PURPOSES } from "../editorial/models.ts";
 import { isHistorical } from "../content/materials.ts";
-import { publishArticle } from "../publication/publish.ts";
+import { savedAnalysis, skipIneligibleProcessing } from "../content/freshness.ts";
+import { publishArticle, republishTx } from "../publication/publish.ts";
 import { BudgetExceededError, failedReceiptId, failureKind } from "../providers/receipts.ts";
 import { editorialPolicy } from "../modules.ts";
 import { readsWholePost, sourceFetchesBody } from "../sources/uses.ts";
@@ -83,22 +84,28 @@ function route(row: RouteRow): Route {
  * Posts of non-editorial sources skip the analysis queue: they only need recording and grouping.
  */
 export async function queueProcessing(articleId: string, opts: { step?: Step; attemptTag?: string; db?: Db } = {}): Promise<string | null> {
-  const db = opts.db ?? sql;
+  if (!opts.db) return sql.begin(tx => queueProcessing(articleId, { ...opts, db: tx }));
+  const db = opts.db;
+  if (await skipIneligibleProcessing(articleId, db, true)) return null;
+  const saved = await savedAnalysis(articleId, db);
+  if (saved?.complete) return null;
+  // A revised/deleted cached result cannot transfer its age exception to extraction or a new model call.
+  if (!saved && await skipIneligibleProcessing(articleId, db)) return null;
   const [row] = await db<RouteRow[]>`${routeRows} WHERE a.id = ${articleId}`;
   if (!row) return null;
   const r = route(row);
+  const step = saved ? "analyze" : opts.step ?? r.step;
   const [queued] = await db<{ processing_attempt_tag: string | null }[]>`
     UPDATE articles SET processing_queued_at = now(), processing_attempt_tag = coalesce(${opts.attemptTag ?? null}, processing_attempt_tag)
     WHERE id = ${articleId} RETURNING processing_attempt_tag`;
   if (!queued) return null;
   // Extraction and the sweep only carry articleId; retain the current evaluation's paid identity.
-  return enqueueRouted(articleId, r, opts.step ?? r.step, queued.processing_attempt_tag ?? undefined, opts.db);
-}
-
-function enqueueRouted(articleId: string, r: Route, step: Step, attemptTag: string | undefined, db?: Db) {
+  const attemptTag = queued.processing_attempt_tag ?? undefined;
   if (step === "extract") return enqueue(QUEUES.extractBody, { articleId }, { singletonKey: articleId, priority: articlePriority({ historical: r.historical }) }, db);
-  if (r.signal && !attemptTag) {
-    return enqueue(QUEUES.groupSignal, { articleId, signalOnly: true }, { singletonKey: articleId, priority: articlePriority(r) }, db);
+  if (r.signal && !attemptTag && !saved) {
+    const jobId = await enqueue(QUEUES.groupSignal, { articleId, signalOnly: true }, { singletonKey: articleId, priority: articlePriority(r) }, db);
+    if (jobId) await db`UPDATE articles SET manual_processing = false WHERE id = ${articleId}`;
+    return jobId;
   }
   const tagged = !!attemptTag;
   return enqueue(QUEUES.analyze, tagged ? { articleId, attemptTag } : { articleId },
@@ -118,22 +125,22 @@ export function needsGrouping(m: { participationMode: string; historical: boolea
  * A post of a non-editorial source: recorded (hot_signal material only feeds heat; isolated material
  * never reaches public surfaces). Returns whether it is discussion evidence to group.
  */
-export async function settleNonEditorial(articleId: string): Promise<{ group: boolean }> {
-  const [row] = await sql<{ participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date; has_pub: boolean }[]>`
-    UPDATE articles a SET processing_state = 'skipped', processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
-    FROM sources s WHERE s.id = a.source_id AND a.id = ${articleId} AND s.participation_mode <> 'editorial'
-    RETURNING s.participation_mode, a.backfill, a.published_at, a.discovered_at,
-      EXISTS (SELECT 1 FROM publications p WHERE p.article_id = a.id) AS has_pub`;
-  if (!row) return { group: false };
-  // Non-editorial material (hot_signal / isolated) never creates new publication rows; only an
-  // existing row (from an editorial source later downgraded) is updated so old visibility retracts.
-  if (row.has_pub) await publishArticle(articleId);
-  return { group: needsGrouping({ participationMode: row.participation_mode, historical: isHistorical(row) }) };
+export async function settleNonEditorial(articleId: string, opts: { revision?: number; attemptTag?: string | null } = {}): Promise<{ group: boolean }> {
+  return sql.begin(async tx => {
+    const [row] = await tx<{ participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
+      UPDATE articles a SET processing_state = 'skipped', processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL, manual_processing = false
+      FROM sources s WHERE s.id = a.source_id AND a.id = ${articleId} AND s.participation_mode <> 'editorial'
+        AND (${opts.revision ?? null}::int IS NULL OR (a.revision = ${opts.revision ?? null} AND a.processing_attempt_tag IS NOT DISTINCT FROM ${opts.attemptTag ?? null}))
+      RETURNING s.participation_mode, a.backfill, a.published_at, a.discovered_at`;
+    if (!row) return { group: false };
+    await republishTx(tx, articleId);
+    return { group: needsGrouping({ participationMode: row.participation_mode, historical: isHistorical(row) }) };
+  });
 }
 
 async function processingInput(articleId: string) {
-  const [row] = await sql<{ participation_mode: string; revision: number; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
-    SELECT s.participation_mode, a.revision, a.backfill, a.published_at, a.discovered_at FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
+  const [row] = await sql<{ participation_mode: string; revision: number; processing_attempt_tag: string | null; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
+    SELECT s.participation_mode, a.revision, a.processing_attempt_tag, a.backfill, a.published_at, a.discovered_at FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
   return row ? { ...row, historical: isHistorical(row) } : null;
 }
 
@@ -143,31 +150,58 @@ async function processingInput(articleId: string) {
  * request; the same tag reuses its receipt.
  */
 export async function processArticle(articleId: string, opts: { attemptTag?: string } = {}): Promise<{ state: string; retryAt?: Date }> {
+  if (await skipIneligibleProcessing(articleId, sql, true)) return { state: "skipped" };
   const row = await processingInput(articleId);
   if (!row) return { state: "missing" };
   try {
+    const saved = await savedAnalysis(articleId);
+    if (saved?.complete) return { state: "already-analyzed" };
+    if (saved) return await recoverSavedAnalysis(articleId, row);
+    if (await skipIneligibleProcessing(articleId)) return { state: "skipped" };
     return await processRevision(articleId, row, opts);
   } catch (error) {
     return afterFailure(articleId, row.revision, error);
   }
 }
 
+/** A crash after analysis resumes only its unfinished projection/identity work, without a new model call. */
+async function recoverSavedAnalysis(articleId: string, row: NonNullable<Awaited<ReturnType<typeof processingInput>>>): Promise<{ state: string }> {
+  return sql.begin(async (tx) => {
+    const [current] = await tx<{ revision: number; manual_processing: boolean; grouping_status: string }[]>`
+      SELECT revision, manual_processing, grouping_status FROM articles WHERE id = ${articleId} FOR UPDATE`;
+    if (!current || current.revision !== row.revision || current.manual_processing) return { state: "stale" };
+    const saved = await savedAnalysis(articleId, tx);
+    if (!saved) return { state: "stale" };
+    if (saved.complete) return { state: "already-analyzed" };
+    await republishTx(tx, articleId);
+    const [publication] = await tx<{ visibility: string }[]>`SELECT visibility FROM publications WHERE article_id = ${articleId}`;
+    // Terminal grouping failures retain their upstream manual-release boundary; only pending work resumes.
+    if (saved.relevance === "pass" && publication?.visibility !== "withdrawn" && current.grouping_status === "pending") {
+      await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: articlePriority({ historical: row.historical }) }, tx);
+    }
+    await tx`UPDATE articles SET processing_state = ${saved.relevance === "block" ? "blocked" : "analyzed"}, processing_error = NULL,
+      processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
+      WHERE id = ${articleId} AND revision = ${row.revision}`;
+    return { state: saved.relevance };
+  });
+}
+
 async function processRevision(articleId: string, row: NonNullable<Awaited<ReturnType<typeof processingInput>>>, opts: { attemptTag?: string }): Promise<{ state: string }> {
   if (row.participation_mode !== "editorial") {
     // Normally queued straight for grouping (queueProcessing); an explicit re-evaluation lands here.
-    const { group } = await settleNonEditorial(articleId);
+    const { group } = await settleNonEditorial(articleId, { revision: row.revision, attemptTag: opts.attemptTag ?? row.processing_attempt_tag });
     if (group) await enqueue(QUEUES.groupSignal, { articleId, signalOnly: true }, { singletonKey: articleId, priority: articlePriority({ signal: true, historical: row.historical }) });
     return { state: "skipped" };
   }
   try {
     const result = await analyzeArticle(articleId, { attemptTag: opts.attemptTag });
     if (!result) return { state: "missing" };
+    if (result.stale) return { state: "stale" }; // the newer revision/request has its own job
     // Only a title or a feed summary: the article page first; extraction queues the analysis again.
     if (result.needsBody || !result.output) {
       await queueProcessing(articleId, { step: "extract" });
       return { state: "fetching-body" };
     }
-    if (result.stale) return { state: "stale" }; // the newer revision has its own job
     const willGroup = needsGrouping({ participationMode: row.participation_mode, historical: row.historical, relevance: result.output.relevance });
     if (willGroup) {
       // Brand-new editorial reports publish once after grouping settles fact_id/story_id/selected,
@@ -180,12 +214,13 @@ async function processRevision(articleId: string, row: NonNullable<Awaited<Retur
       await publishArticle(articleId);
     }
     await sql`UPDATE articles SET processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
-              WHERE id = ${articleId} AND revision = ${row.revision}`;
+              WHERE id = ${articleId} AND revision = ${row.revision}
+                AND processing_attempt_tag IS NOT DISTINCT FROM ${opts.attemptTag ?? row.processing_attempt_tag}`;
     return { state: result.output.relevance };
   } catch (error) {
     if (shutdownSignal.signal.aborted) throw error;
     if (failureKind(error) === "unknown") {
-      // The provider may have billed this request: stop; ops.recover releases it once and requeues the article.
+      // The provider may have billed this request: stop until billing is checked; model receipts are never auto-released.
       await sql`UPDATE articles SET processing_state = 'failed', processing_error = ${`receipt ${failedReceiptId(error)} outcome unknown`}
                 WHERE id = ${articleId} AND revision = ${row.revision}`;
       return { state: "unknown-receipt" };
@@ -238,6 +273,7 @@ export async function registerContentJobs(boss: PgBoss) {
  */
 export async function registerExtractionJobs(boss: PgBoss) {
   await work(boss, QUEUES.extractBody, { localConcurrency: 4, pollingIntervalSeconds: 2 }, async ({ articleId }) => {
+    if (await skipIneligibleProcessing(articleId)) return { state: "skipped" };
     const [input] = await sql<{ revision: number }[]>`SELECT revision FROM articles WHERE id = ${articleId}`;
     if (!input) return { state: "missing" };
     try {
@@ -281,13 +317,9 @@ export async function sweepUnprocessed(): Promise<{ enqueued: number }> {
         AND (a.processing_queued_at IS NULL OR a.processing_queued_at < now() - ${QUEUED_STALE}::interval)
       ORDER BY a.discovered_at DESC LIMIT 500 FOR UPDATE OF a SKIP LOCKED`;
     if (!rows.length) return { enqueued: 0 };
-    const stamped = await tx<{ id: string; processing_attempt_tag: string | null }[]>`
-      UPDATE articles SET processing_queued_at = now() WHERE id = ANY(${rows.map(r => r.id)}::text[]) RETURNING id, processing_attempt_tag`;
-    const tags = new Map(stamped.map(r => [r.id, r.processing_attempt_tag]));
     let enqueued = 0;
     for (const row of rows) {
-      const r = route(row);
-      if (await enqueueRouted(row.id, r, r.step, tags.get(row.id) ?? undefined, tx)) enqueued++;
+      if (await queueProcessing(row.id, { db: tx })) enqueued++;
     }
     return { enqueued };
   });

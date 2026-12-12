@@ -107,9 +107,9 @@ test("a few Han characters in a long English body do not make it Chinese", () =>
   assert.equal(looksZh("Hello 世界"), true);
 });
 
-test("displayTag maps slash tags to clean labels, hides internal filter tags, and keeps ordinary tags", () => {
-  assert.equal(displayTag("开源/仓库"), "开源");
-  assert.equal(displayTag("部署/工程"), "工程部署");
-  assert.equal(displayTag("非AI/通用工具"), null);
+test("9BTC keeps Web3 slash tags and ordinary labels unchanged", () => {
+  assert.equal(displayTag("研究/数据"), "研究/数据");
+  assert.equal(displayTag("DeFi/产品"), "DeFi/产品");
+  assert.equal(displayTag("预测市场"), "预测市场");
   assert.equal(displayTag("OpenAI"), "OpenAI");
 });

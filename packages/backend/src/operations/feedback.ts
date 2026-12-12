@@ -1,3 +1,4 @@
+import { PAID_FEATURES } from "@aihot/site";
 // Feedback: content, optional email, page URL, one optional screenshot. The screenshot goes to the
 // internal Feishu chat and only its image key is stored (without that chat the file stays here). A report
 // from a page a module handles itself (ServerModule.feedbackPages) is not told to the chat. Abuse
@@ -395,7 +396,7 @@ async function pushFeedback(id: number): Promise<"sent" | "kept" | "disabled" | 
     const guard = guardModuleFeedback(fb);
     if (guard?.action === "spam") {
       if (await settleAutoSpam(id, guard.reason)) return "dropped";
-    } else if (guard?.action !== "keep") {
+    } else if (PAID_FEATURES.feedbackNoiseJudgement && guard?.action !== "keep") {
       const verdict = await judgeFeedback(fb).catch(() => null);
       if (verdict?.data.noise) {
         if (await settleAutoSpam(id, "模型判断没有内容", verdict.receiptId)) return "dropped";

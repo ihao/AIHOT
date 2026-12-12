@@ -70,7 +70,11 @@ export const config = {
   dataDir: str("AIHOT_DATA_DIR", path.join(REPO_ROOT, ".data")),
   // Name of this deployment in alerts ("production" sends them without a prefix).
   environmentName: str("AIHOT_ENVIRONMENT", isProduction ? "production" : "development"),
+  /** 9BTC: stale/undated automatic work must not consume model budget. Zero allows historical replay. */
+  contentMaxAgeHours: int("AUTOMATIC_CONTENT_MAX_AGE_HOURS", 48),
   devAdmin: env.DEV_AUTH_ROLE === "admin" ? { displayName: env.DEV_AUTH_DISPLAY_NAME || "Dev Admin" } : null,
+  /** The admin password (at least 12 characters), for sites with admin pages. */
+  adminPassword: env.ADMIN_PASSWORD || null,
 };
 
 export type CredentialGroup = "models" | "collectors" | "integrations" | "auth";

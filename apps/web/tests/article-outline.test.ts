@@ -13,7 +13,7 @@ test("a short laptop window keeps several outline entries and can reach the last
     body: { zh: outline.map((o) => `<h2 id="${o.id}">${o.text}</h2><p>${"固定正文。".repeat(100)}</p>`).join(""), original: null, zhKind: "original", complete: true },
   });
   const api = fakeApi((url) => (url.pathname === "/api/site/items/outline-short" ? item : undefined));
-  const browser = await chromium.launch({ channel: "chromium" });
+  const browser = await chromium.launch({ chromiumSandbox: true, channel: "chromium" });
   let web: WebServer | undefined;
   try {
     web = await startWebServer(api);
@@ -83,8 +83,8 @@ test("back to top resets scrolled article rails and outline", async () => {
   });
   const web = await startWebServer(fakeApi((url) => (url.pathname === "/api/site/items/back-to-top-rails" ? item : undefined)));
   const cases = [
-    { name: "chromium side", engine: chromium, launch: { channel: "chromium" as const }, viewport: { width: 1280, height: 560 }, expectedRails: 1 },
-    { name: "chromium 2xl", engine: chromium, launch: { channel: "chromium" as const }, viewport: { width: 1600, height: 420 }, expectedRails: 2 },
+    { name: "chromium side", engine: chromium, launch: { chromiumSandbox: true, channel: "chromium" as const }, viewport: { width: 1280, height: 560 }, expectedRails: 1 },
+    { name: "chromium 2xl", engine: chromium, launch: { chromiumSandbox: true, channel: "chromium" as const }, viewport: { width: 1600, height: 420 }, expectedRails: 2 },
     { name: "webkit side", engine: webkit, launch: {}, viewport: { width: 1280, height: 560 }, expectedRails: 1 },
   ];
   try {
@@ -96,7 +96,7 @@ test("back to top resets scrolled article rails and outline", async () => {
         const nav = page.getByRole("navigation", { name: "本文目录" });
         // Wait for the outline to become interactive before scrolling the article.
         await expect(nav).toHaveAttribute("tabindex", "0");
-        const rails = page.locator("main aside > div:visible");
+        const rails = page.locator("main aside > div[data-scroll-top]:visible");
         assert.equal(await rails.count(), c.expectedRails, `${c.name}: visible rail count`);
 
         await page.getByRole("heading", { level: 1, name: item.title }).hover();

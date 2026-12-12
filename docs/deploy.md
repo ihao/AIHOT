@@ -1,5 +1,17 @@
 # 部署
 
+## 9BTC 生产升级须知
+
+EU 生产使用 `deploy/eu.compose.yml` 与固定镜像覆盖文件。已有库不重新导入种子。2026 年 12 月 13 日的 85 项旧库必须先对候选副本执行 `deploy/preserve-20261213.sql`，再执行原版迁移，核对归档和保留列。只有迁移成功且数据核对一致后才切换。回滚需要旧镜像和匹配的旧库。详见[当次发布记录](research/2026-12-13-upstream-release.md)。下列旧日期说明只适用于对应升级。
+
+## 9BTC 2026-10-14 公开质量修复
+
+全部动态新增 `industry/selection.ts` 的 `publicFloor=10`。低于 10 分、未评分或 UNKNOWN 的 editorial 内容保持内部，包括详情和 Markdown；原文、分析和回执不删除。精选门槛、来源授权及预算保持既有配置。
+
+升级后暂停 worker，备份数据库，并先运行 `node scripts/rebuild-quality.ts` 查看历史修复清单；确认精选不会变化后运行 `node scripts/rebuild-quality.ts --apply`。工具只从已保存结果重建公开投影，不调用模型，并比较修复前后的原文/分析/回执/设置摘要、完整精选行及机器代表集合。中断后可重新运行。修复后的再次运行应无待处理公开拒收项。工具输出可能包含内部内容标题，只保存在受限运维目录；凭据及数据库备份不得提交。
+
+生产切换前应在独立恢复库演练并保存原镜像及数据库快照。由于历史公开投影被撤回，完整回退必须同时恢复旧投影或已验证数据库备份，并先保护发布后新增数据。核验所有公开列表、详情、Markdown、RSS、API、Agent/MCP、主题、事件、报告与站点地图，随后恢复 worker。
+
 ## 用 Docker（推荐）
 
 需要一台装了 Docker（带 Compose）的机器。云服务器建议至少 2 核、4 GB 内存，构建镜像时要用到。
@@ -10,7 +22,7 @@ cd myhot
 node scripts/init-env.ts --llm-key <你的模型 API Key>
 ```
 
-`init-env.ts` 会生成 `.env`，填好随机密钥。机器上没有 Node 的话，把 `.env.example` 复制成 `.env`，自己填 `SESSION_SECRET`、`IMG_PROXY_SIGN_SECRET`、`POSTGRES_PASSWORD`（各用 `openssl rand -hex 32` 生成）和 `LLM_API_KEY`。
+`init-env.ts` 会生成 `.env`，填好随机密钥和管理员密码，并把密码打印一次。机器上没有 Node 的话，把 `.env.example` 复制成 `.env`，自己填 `ADMIN_PASSWORD`（至少 12 位）、`SESSION_SECRET`、`IMG_PROXY_SIGN_SECRET`、`POSTGRES_PASSWORD`（各用 `openssl rand -hex 32` 生成）和 `LLM_API_KEY`。
 
 启动前检查 `.env` 的 `SITE_URL`：本机试用保留 `http://localhost:3000`；部署到服务器时改成读者实际访问的地址。例如通过服务器 IP 访问时（把示例 IP 换成自己的）：
 
@@ -26,9 +38,9 @@ RSS、分享链接、站点地图和 Agent Markdown 中的绝对链接都使用�
 docker compose up -d --build
 ```
 
-启动后打开 `http://服务器地址:3000`。第一次启动会导入示范信源，一两分钟后开始出现内容；第一次导入的一百多条资料大约半小时处理完（每条都要预筛、评分、结构化、写标题摘要，再归组）。
+启动后打开 `http://服务器地址:3000`，后台在 `/admin`，用管理员密码登录。第一次启动会导入示范信源，一两分钟后开始出现内容；第一次导入的一百多条资料大约半小时处理完（每条都要预筛、评分、结构化、写标题摘要，再归组）。
 
-`docker compose` 会起四个容器：`db`（PostgreSQL 17）、`setup`（每次启动先跑数据库迁移和种子数据，然后退出）、`api`（单进程同时提供网页 SSR、API、RSS 与 MCP，监听 3000 端口）、`worker`（抓取、模型处理、定时任务）。
+`docker compose` 会起五个容器：`db`（PostgreSQL 17）、`setup`（每次启动先跑数据库迁移和种子数据，然后退出）、`api`、`worker`（抓取、模型处理、定时任务）、`web`（网页）。`web` 只接收网站地址、API 地址等网页配置，通过 HTTP 读取 API；数据库、模型和管理员密钥，以及数据卷，只交给后端容器。
 
 ### 在中国大陆的服务器上
 
@@ -45,6 +57,7 @@ docker compose up -d --build
 SITE_URL=https://example.com
 SITE_DOMAIN=example.com
 PORT=127.0.0.1:3000        # 3000 端口只给本机的 Caddy 用，不直接对外
+TRUST_PROXY=true           # 访客地址从 Caddy 转来的请求头里读
 ```
 
 再用带 HTTPS 的方式启动，Caddy 会自动申请和续期证书：
@@ -53,7 +66,7 @@ PORT=127.0.0.1:3000        # 3000 端口只给本机的 Caddy 用，不直接对
 docker compose --profile https up -d --build
 ```
 
-已经有 Nginx 的话，不用 Caddy，把站点反向代理到 `http://127.0.0.1:3000`，带上 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header X-Forwarded-Proto $scheme;`。`SITE_URL` 一定要写成读者实际访问的地址：生成的链接、RSS、分享图和 MCP 都用它。
+已经有 Nginx 的话，不用 Caddy，把站点反向代理到 `http://127.0.0.1:3000`，带上 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header X-Forwarded-Proto $scheme;`（后台登录按它判断访问是不是 HTTPS，少了它登录 cookie 会丢掉 Secure），并在 `.env` 里设 `TRUST_PROXY=true`。`SITE_URL` 一定要写成读者实际访问的地址：生成的链接、RSS、分享图和 MCP 都用它。
 
 MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`。额外主机用 `MCP_ALLOWED_HOSTS` 配置，以逗号分隔，例如 `extra.example:8443,[2001:db8::1]`。主机名不区分大小写，IPv6 必须加方括号；可带 0–65535 的十进制端口，匹配时忽略端口。包含路径、用户信息或非法端口的配置不会生效。`127.1` 等别名需要明确列入；此配置只影响 Host 校验，不扩大浏览器 Origin 许可。
 
@@ -61,11 +74,18 @@ MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`�
 
 ### 更新
 
+#### 9BTC 合并上游 4.0（2026 年 10 月 10 日）
+
+业务分支 `feat/9btc-web3` 的同步策略见 [上游持续合并约定](upstream-sync.md)。生产旧基线的 47 项迁移升级为 72 项，已在隔离数据库演练；迁移不重新分析历史文章。上游迁移会删除旧排行榜、监控、数据库主题表及废弃列，部署前保存可恢复备份；主题配置已保留在 `industry/topics.json`，费用价格证据在删除旧列前归档。旧核验记录与费用账本保留，不重新启用旧核验任务。
+
+价格证据的正式建表迁移为单条在线 DDL `0085_ninebtc_model_price_evidence.sql`。尚未执行上游历史迁移 `0051_drop_unused_state.sql` 时，`site/migrations.ts` 在同一事务中先建该表并保全旧价格目录的少量配置元数据，再执行原样的 `0051`；失败时归档和删列一起回滚，重跑不会重复覆盖证据。此预处理不触及文章、分析或费用账本，沿用迁移锁等待及语句超时保护；无需改写历史 SQL、手工修改迁移账本或关闭迁移检查。已经执行 `0051` 的数据库不会重做归档，旧列已经删除而无备份的证据无法补造，启用金额限额前须重新核对价格。安全设计与回滚演练见[数据库升级约定](upstream-sync.md#数据库升级)。
+
+日报 08:00、周报每周一 10:00、月报每月 1 日 10:30（北京时间）自动生成最新到期一期，不批量补历史缺期，也不改写已有报告；周月汇总受费用预算约束。`AUTOMATIC_CONTENT_MAX_AGE_HOURS` 默认 48，来源停用、过期或无日期资料不自动进入付费处理；已完成的同一材料版本复用保存结果，不因提示词更新重跑模型。生产更新按下方备份、停旧服务、迁移和启动顺序执行。
 **2026 年 10 月 31 日的引擎同步**有三个数据库迁移（`0090`–`0092`），照下面的命令更新时 setup 会跑它们：信源多一列可选的类别 `selection_class`，反馈多了 `kind`（类型）和 `idea`（归入的建议）两列，都可以为空，旧数据不用改。没有必填的新环境变量。要注意的变化：
 
 - **`industry/selection.ts` 多了 `classes` 和 `browseFloor`**，见 [精选与校准](selection.md#门槛industryselectionts)；自己改过这个文件的，合并时补上这两项，不补通不过类型检查。
   - `classes`：信源类别和它的门槛下限。后台“信源”页可以给官方信源选一个类别，门槛抬到不低于类别的数，只抬不降；不选类别的信源和原来一样。
-  - `browseFloor`（默认 40）：浏览“全部动态”（网页列表，`/api/v1/items` 和 `/api/v1/agent/latest` 的 `mode=all`，MCP 最新列表的 `all`，“全部动态”RSS）只出平均分不低于它的资料，没评上分的照常出；带搜索词时仍搜全部。想和原来一样全部列出，设成 `0`。
+  - 本站 `browseFloor=10`，与 `publicFloor` 一致。未评分、低于 10 分、预筛未确认的内容保持内部状态，搜索和浏览均受限。
 - **告警**：
   - 新增“大量信源抓取失败”：开着采集时，最近一次抓取失败的信源不少于 50 个、且占最近抓取过的信源 15% 以上，按“读者受影响”一级告警，多半是服务器连外网的线路或代理断了。
   - 选填的 `WEBHOOK_HUB_URL`、`WEBHOOK_HUB_KEY`（协议见 `.env.example`）：配好后（还要 `FEISHU_INTERNAL_ENABLED=true`），“读者受影响”和“今天要处理”两级的告警先交给你自己的自动处理服务，交出去 1 小时（读者受影响）或 3 小时（今天要处理）后还没恢复，或者同一个问题一天里第三次交出去，才发给你；只有你能处理的（比如模型服务拒绝调用、要核对账号或额度）照常立刻发。09:00 的系统日报被它收下就不再发给你。发给你本人的消息也先交给它的 `/tell`，没收下再走飞书。超过 30 分钟送不出去，会告警“自动处理暂时接不到任务”，这期间告警直接发给你。不配置就和原来一样。以前代码里读过、没写进文档的 `AGENT_WEBHOOK_URL`、`AGENT_WEBHOOK_KEY` 不再读取，请求格式也换了，用过的照 `.env.example` 改。
@@ -89,23 +109,15 @@ MCP 默认接受 `SITE_URL` 的主机以及 `localhost`、`127.0.0.1`、`[::1]`�
 ```bash
 git pull
 docker compose build
-docker compose stop api worker
+docker compose stop api worker web
 docker compose run --rm setup && docker compose up -d
 ```
 
-迁移成功后再启动服务；迁移失败时先查看错误，不要继续启动。使用 HTTPS 配置的站点继续保留 `--profile https`。旧的 API 和 worker 要在迁移前停下：迁移可能删表删列，旧代码还在跑会出错；正常关闭 worker 会等进行中的付费调用收尾（最长三分多钟）。非 Docker 部署也按“备份、构建、停止 API/worker、迁移（`scripts/migrate.ts`）、种子数据（`scripts/seed.ts`）、启动”的顺序更新。
+迁移成功后再启动服务；迁移失败时先查看错误，不要继续启动。使用 HTTPS 配置的站点继续保留 `--profile https`。旧的 API 和 worker 要在迁移前停下：迁移可能删表删列，旧代码还在跑会出错；正常关闭 worker 会等进行中的付费调用收尾（最长三分多钟）。非 Docker 部署也按“备份、构建、停止 API/worker/web、迁移（`scripts/migrate.ts`）、种子数据（`scripts/seed.ts`）、启动”的顺序更新。
 
 新迁移遇到长期占锁会报出文件名和等待超时，先处理占锁事务，再重跑 setup，不要跳过迁移或改写迁移账本。并发索引创建中断可能留下无效索引：核实报错中的对象后，用 `DROP INDEX CONCURRENTLY <索引名>` 清理该失败索引再重跑；有效但定义不同的同名索引须先核对差异。这些保护不改变上述 Docker 更新顺序，跨旧版本升级仍可能执行历史上的破坏性迁移。
 
 下面按时间从新到旧列出每次更新要注意的事。
-
-#### 合并网页 SSR 与 API 为单进程（2026 年 12 月 11 日）
-
-没有迁移。网页服务端渲染已直接并入 `apps/api/src/main.ts`，不再需要单独启动 `web` 容器或 `apps/web/server.ts`，也不再需要 `API_FALLBACK_URL` 与 `TRUST_PROXY`。Docker 部署更新后直接由 `api` 容器在 3000 端口对外提供网页与全部接口（`docker compose up -d --build --remove-orphans` 会自动清理旧的 `web` 容器）；自定义 Nginx / Caddy 反向代理指向原 `web:3000` 的配置请改为 `api:3000`。
-
-#### 退场引擎网页后台与 `ADMIN_PASSWORD`（2026 年 12 月 11 日）
-
-没有迁移。引擎自带的 `/admin` 网页后台、`/admin/login`、`/api/auth/*` 与引擎 `/api/admin/*` 写接口已退场，不再读取 `ADMIN_PASSWORD` 或 `site/site.ts` 中的 `ADMIN`；日常信源、内容、反馈和运行运维继续通过 `packages/backend/src/admin/` 下的后端函数脚本操作，旧数据库表 `admin_users` / `admin_sessions` 暂保留以兼容平滑升级。升级后可从 `.env` 删除 `ADMIN_PASSWORD`，自己维护 `site/site.ts` 的站点可移除未使用的 `ADMIN` 导出。
 
 #### 界面文字中英文并排（2026 年 11 月 24 日）
 
@@ -279,7 +291,7 @@ docker compose exec -T db pg_dump -U aihot aihot | gzip > myhot-$(date +%F).sql.
 ### 看日志
 
 ```bash
-docker compose logs -f --tail 100 api worker
+docker compose logs -f --tail 100 api worker web
 ```
 
 后台的“运行”页能看到每个定时任务最近的结果，“信源”页能看到每个信源的抓取状况。
@@ -319,6 +331,7 @@ createdb myhot
 
 ```bash
 DATABASE_URL=postgres://你的用户名@127.0.0.1:5432/myhot
+API_BASE_URL=http://127.0.0.1:3001
 ```
 
 然后：
@@ -328,14 +341,22 @@ node --env-file=.env scripts/migrate.ts
 node --env-file=.env scripts/seed.ts
 npm run build -w @aihot/web
 
-NODE_ENV=production API_PORT=3000 node --env-file=.env apps/api/src/main.ts   # 网页与接口，3000 端口
-NODE_ENV=production node --env-file=.env apps/worker/src/main.ts              # 后台任务
+NODE_ENV=production node --env-file=.env apps/api/src/main.ts          # 接口，3001 端口
+NODE_ENV=production node --env-file=.env apps/worker/src/main.ts       # 后台任务
+cd apps/web && NODE_ENV=production node --env-file=../../.env server.ts   # 网页，3000 端口
 ```
 
-两个进程都要带 `NODE_ENV=production`。api 和 worker 不带它就按开发环境运行：启动时不检查生产密钥，开发模式下若未预先构建网页会仅提供 API。
+三个进程都要带 `NODE_ENV=production`。api 和 worker 不带它就按开发环境运行：启动时不检查生产密钥和管理员密码，`DEV_AUTH_ROLE` 免登录也会生效。
+
+自行部署两个同版本的 API 实例时，可以给网页进程设置 `API_FALLBACK_URL`。主 API 连不上时，网页读取和实时订阅可以改用备用地址。单实例部署留空即可。
 
 图片缓存文件默认由 API 返回。自行部署时，只有 API 前方的同机 Nginx 已配置缓存文件的内部转发和代理请求头，才在 API 进程的环境中设置 `MEDIA_ACCEL_REDIRECT=1`。
 
-两个进程要一直运行，生产环境用 systemd 或 pm2 守护（守护配置里同样设 `NODE_ENV=production`）。停止 worker 时给它 515 秒（systemd 的 `TimeoutStopSec=515`、pm2 的 `kill_timeout: 515000` 和 `treekill: false`），覆盖队列的 470 秒排空和数据库清理；systemd 还需设 `KillMode=mixed`，只先通知主进程停止接任务，让正在备份的 `pg_dump`、`tar` 自然完成。被提前杀掉的调用结果不明，要等至少半小时自动放行后才会重试。
+三个进程要一直运行，生产环境用 systemd 或 pm2 守护（守护配置里同样设 `NODE_ENV=production`）。停止 worker 时给它 515 秒（systemd 的 `TimeoutStopSec=515`、pm2 的 `kill_timeout: 515000` 和 `treekill: false`），覆盖队列的 470 秒排空和数据库清理；systemd 还需设 `KillMode=mixed`，只先通知主进程停止接任务，让正在备份的 `pg_dump`、`tar` 自然完成。被提前杀掉的调用结果不明，要等至少半小时自动放行后才会重试。
 
-开发时用带热更新的方式：`npm run dev:api`、`npm run dev:worker`、`npm run dev:web`。
+开发时用带热更新的方式：`npm run dev:api`、`npm run dev:worker`、`npm run dev:web`。开发时想免登录进后台，在 `.env` 里设 `DEV_AUTH_ROLE=admin`（生产环境会拒绝启动）。
+
+
+### 9BTC 2026-11-04 升级说明
+
+本轮增量整合 cd424b0，既有 73 项迁移不改，新增 12 项后为 85。按完整文件名执行（含两个不同名字的 0086），只运行迁移、不为升级重跑种子或历史内容。保留 site/migrations.ts 价格证据 hook；迁移前实际恢复生产备份并核对旧列全行指纹、报告/来源/费用/公开集合。新版 Node 最低 24.22.1，EU worker 停止宽限为 515 秒，与 470 秒队列排空窗口配套。本站 browseFloor 为 10，classes 为空；新增卡片比较与反馈模型判断默认关闭。生产环境、来源授权、模型路由和额度不随同步覆盖。

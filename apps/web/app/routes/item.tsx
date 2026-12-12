@@ -1,3 +1,4 @@
+import { BtcIngestionPrice } from "../features/market/BtcIngestionPrice";
 import { TopicLinks } from "../components/ui/TopicLinks";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Await, useLoaderData, type ClientLoaderFunctionArgs } from "react-router";
@@ -549,6 +550,8 @@ function ItemView({ item, followups, arrived = false }: Loaded & { arrived?: boo
               {tagLinks.slice(0, 6)}
             </div>
           )}
+
+          <BtcIngestionPrice quote={item.btcAtIngestion} detail />
 
           {item.story && <StoryFollowups followups={followups} story={item.story} currentId={item.id} />}
 

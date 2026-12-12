@@ -341,6 +341,8 @@ async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<D
       WHERE a.id = ${articleId} FOR UPDATE OF a`;
     if (!current) return null;
     if (current.participation_mode !== "editorial") return current;
+    // A delayed grouping job must not revive a withdrawn item or reset its previous decision.
+    if ((await publishArticleTx(tx, articleId, { withdrawOnly: true }))?.visibility === "withdrawn") return { ...current, withheld: true };
     await tx`UPDATE articles SET grouping_status = 'pending', grouped_at = NULL, grouping_error = NULL, grouping_receipt_id = NULL WHERE id = ${articleId}`;
     // An unfinished decision on a previously selected article (revision, explicit regroup) withdraws its
     // old public seat in this transaction. Brand-new ungrouped articles skip premature publication and
@@ -355,6 +357,7 @@ async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<D
     return current;
   });
   if (!input) return { verdict: "skipped" };
+  if ("withheld" in input) return { verdict: "standalone" };
   if (input.participation_mode !== "editorial") {
     return groupSignal(articleId, { regroup: opts.regroup, deferRematch: opts.deferRematch });
   }
@@ -501,31 +504,15 @@ async function decide(
   };
   const embedText = reportText(title, an?.summary_zh ?? null, a.title);
 
-  // History founds no event and adds no heat; selected historical items still face Plane 4 anti-dup.
-  // Pass queryVec=null so recallSelectedBackground/recallCards short-circuit at ¥0 when no candidate cards exist.
+  // A historical archive cannot purchase an embedding or a new reading-value judgement.
   if (historical) {
-    const receipts: number[] = [];
-    const commitHistorical = async (selection: SelectionValue, replaces?: { ids: string[]; title: string }) => {
-      const pub = await sql.begin(async (tx) => {
-        await lockCurrentRevision(tx, articleId, a.revision);
-        await markGrouped(articleId, a.revision, selection, tx);
-        for (const rid of receipts) await completeReceipt(tx, rid);
-        return finalizePublicationTx(tx, articleId, replaces);
-      });
-      syncSelectedIndexAfterCommit(articleId, null, a.source_id, a.discovered_at, embedText, a.title, null, pub);
-      return pub.retired;
-    };
-    if (!reader) {
-      const { selection, replaces } = await resolvePlane4(null, null, queryView, null, a.body_text, receipts, { historical: true });
-      const retired = await commitHistorical(selection, replaces);
-      return { verdict: "historical", ...(retired ? { retired } : {}) };
-    }
-    const retired = await withSelectionArbitrationLock(async () => {
-      await activeEditorialIndex.ensureLoaded();
-      const { selection, replaces } = await resolvePlane4(reader, null, queryView, null, a.body_text, receipts, { historical: true });
-      return withEditorialCommitLock(() => commitHistorical(selection, replaces));
+    const pub = await sql.begin(async (tx) => {
+      await lockCurrentRevision(tx, articleId, a.revision);
+      await markGrouped(articleId, a.revision, { addsValue: addedValue !== false, reason: HISTORICAL_ARCHIVE_REASON }, tx);
+      return finalizePublicationTx(tx, articleId);
     });
-    return { verdict: "historical", ...(retired ? { retired } : {}) };
+    syncSelectedIndexAfterCommit(articleId, null, a.source_id, a.discovered_at, embedText, a.title, null, pub);
+    return { verdict: "historical" };
   }
 
   // Explicitly insufficient or failed-relevance material supplies no event identity.

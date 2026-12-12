@@ -13,6 +13,8 @@ import {
 } from "./receipts.ts";
 import { enterModelCircuit, recordModelHealth, type CircuitPermit } from "./circuit.ts";
 
+import { clearProviderProbe, providerCapacityKey, ProviderBudgetExceededError, recordProviderBudgetStop } from "./provider-capacity.ts";
+
 export interface ModelSpec extends ModelPreset {
   key: string;
 }
@@ -115,6 +117,31 @@ export function rejectConnectFailure(error: unknown): never {
   throw error;
 }
 
+type ChatIdentityOptions = Pick<ChatJsonOptions<z.ZodType>, "model" | "purpose" | "promptVersion" | "system" | "user" | "temperature" | "maxTokens" | "attemptTag"> & { subject?: string };
+
+/** These controls add no model input and cannot expand the single bounded output. */
+function boundedModelExtras(extra: Record<string,unknown>): boolean {
+  if (!extra || typeof extra!=='object' || Array.isArray(extra)) return false;
+  return Object.entries(extra).every(([key,value])=>{
+    if (key==='enable_thinking'||key==='clear_thinking') return typeof value==='boolean';
+    if (key==='max_tokens') return typeof value==='number'&&Number.isSafeInteger(value)&&value>0;
+    if (key==='n') return value===1;
+    if (['temperature','top_p','presence_penalty','frequency_penalty','seed'].includes(key)) return typeof value==='number'&&Number.isFinite(value);
+    if (key==='thinking') {
+      if (!value||typeof value!=='object'||Array.isArray(value)) return false;
+      const thinking=value as Record<string,unknown>;
+      return (thinking.type==='enabled'||thinking.type==='disabled')&&Object.entries(thinking).every(([field,v])=>
+        field==='type'||(field==='clear_thinking'&&typeof v==='boolean'));
+    }
+    if (key==='response_format') {
+      if (!value||typeof value!=='object'||Array.isArray(value)) return false;
+      const format=value as Record<string,unknown>;
+      return (format.type==='json_object'||format.type==='text')&&Object.keys(format).every(field=>field==='type');
+    }
+    return false;
+  });
+}
+
 export function isConnectFailure(error: unknown): boolean {
   const cause = (error as Error)?.cause ?? error;
   if (cause instanceof AggregateError) return cause.errors.length > 0 && cause.errors.every(isConnectFailure);
@@ -138,18 +165,41 @@ function modelSpec(model: string): ModelSpec {
   return spec;
 }
 
-function requestFor<S extends z.ZodType>(opts: ChatJsonOptions<S>, spec: ModelSpec, prompt: ReturnType<typeof preparePrompt>) {
+function requestFor(opts: ChatIdentityOptions, spec: ModelSpec, prompt: ReturnType<typeof preparePrompt>) {
   const temperature = opts.temperature ?? 0.2;
-  // Never below 512: a smaller cap cut short structured answers down to an empty response (production, 2026-06-19).
   const maxTokens = Math.max(opts.maxTokens ?? 1500, 512) + (spec.reasoningTokens ?? 0);
-  const { systemHash, userHash, userChars } = prompt;
-  const request: ReceiptRequest = {
-    service: spec.service, model: spec.model, purpose: opts.purpose, subject: opts.subject,
-    identity: { model: spec.model, promptVersion: opts.promptVersion, system: systemHash, user: userHash, temperature, maxTokens, extra: spec.extra ?? null },
-    requestSummary: { promptVersion: opts.promptVersion, systemHash, userHash, userChars, temperature, maxTokens },
+  const userText = typeof prompt.content === "string" ? prompt.content : JSON.stringify(prompt.content);
+  const messages = [...(opts.system ? [{role:'system',content:opts.system}] : []),{role:'user',content:prompt.content}];
+  // A byte-level token bound deliberately overestimates text. Framing covers protocol tokens.
+  const inputTokenBound = Buffer.byteLength(JSON.stringify(messages),'utf8') + 1024 + messages.length*64;
+  const extra = spec.extra ?? {};
+  const actualMaxTokens = Object.hasOwn(extra,'max_tokens') ? extra.max_tokens : maxTokens;
+  const thinking = extra.thinking as {type?:string}|undefined;
+  const explicitlyNoThinking = extra.enable_thinking===false || thinking?.type==='disabled';
+  const reasoning = extra.enable_thinking===true || thinking?.type==='enabled' || (spec.reasoningTokens ?? 0) > 0;
+  const hasImage = Array.isArray(opts.user) && opts.user.some(part=>part.type==='image_url');
+  const boundedOutput = typeof actualMaxTokens==='number'&&Number.isSafeInteger(actualMaxTokens)&&actualMaxTokens>0;
+  const boundedInput = boundedModelExtras(extra);
+  // Any enabled signal wins over conflicting disable fields: reasoning has no proven billable bound.
+  const modelBudgetBounded=boundedInput&&boundedOutput&&!hasImage&&!spec.vision&&!reasoning
+    && (spec.key!=='default'||explicitlyNoThinking);
+  const receiptRequest = {
+    service: spec.service,
+    model: spec.model,
+    purpose: opts.purpose,
+    subject: opts.subject,
+    identity: { model: spec.model, promptVersion: opts.promptVersion, system: prompt.systemHash, user: prompt.userHash, temperature, maxTokens, extra: spec.extra ?? null },
+    requestSummary: { promptVersion: opts.promptVersion, systemHash: prompt.systemHash, userHash: prompt.userHash, userChars: userText.length,
+      systemBytes:Buffer.byteLength(opts.system),userBytes:Buffer.byteLength(userText),inputTokenBound,modelBudgetBounded,temperature,maxTokens:actualMaxTokens },
+    modelBudget: {inputTokens:inputTokenBound,maxOutputTokens:typeof actualMaxTokens==='number'?actualMaxTokens:0,bounded:modelBudgetBounded},
     attemptTag: opts.attemptTag,
-  };
-  return { spec, request, temperature, maxTokens, prompt };
+  } satisfies ReceiptRequest;
+  return { spec, temperature, maxTokens, prompt, request: receiptRequest };
+}
+
+export function chatJsonRequestIdentity(opts: ChatIdentityOptions) {
+  const { request: receiptRequest, temperature, maxTokens } = requestFor(opts, modelSpec(opts.model), preparePrompt(opts));
+  return { receiptRequest, temperature, maxTokens };
 }
 
 /** A call without a backup waits this long for its answer. */
@@ -195,6 +245,7 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, plan?: Re
   if (!baseUrl || !apiKey || !spec.model) throw new ModelUnavailableError(`Model ${spec.key} is not configured (${spec.baseUrlEnv}, ${spec.apiKeyEnv}${spec.key === "default" ? ", LLM_MODEL" : ""})`);
 
   const { request, temperature, maxTokens, prompt } = plan ?? requestFor(opts, spec, preparePrompt(opts));
+  const capacityKey = providerCapacityKey(baseUrl, apiKey);
   const timeoutMs = opts.timeoutMs ?? (circuit ? FAILOVER_TIMEOUT_MS : TIMEOUT_MS);
   let permit: CircuitPermit;
   const body: Record<string, unknown> = {
@@ -212,7 +263,7 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, plan?: Re
   };
 
   const receipt = await paidRequest(
-    { ...request, fallbackFor },
+    { ...request, providerCapacityKey: capacityKey, fallbackFor },
     async () => {
       const started = performance.now();
       let res: Response;
@@ -222,17 +273,26 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, plan?: Re
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(timeoutMs),
+          redirect: "error", signal: AbortSignal.timeout(timeoutMs),
         });
         text = await res.text();
+        if (res.status === 429) {
+          let code: unknown;
+          try { const body = JSON.parse(text); code = body.error?.code ?? body.code; } catch { /* Keep normal HTTP rejection handling. */ }
+          if (code === "BudgetLimitExceeded") {
+            await recordProviderBudgetStop(capacityKey, spec.service);
+            throw new ProviderBudgetExceededError(spec.service, true);
+          }
+        }
         assertAccepted(spec.service, res.status, text);
       } catch (error) {
         const failure = isConnectFailure(error) ? new ProviderRejectedError(`connect failed: ${String(error)}`, null, true) : error;
         // A refusal is the provider answering; any other failure counts against its availability.
-        if (circuit) await recordModelHealth(spec.service, permit!, failureKind(failure) !== "refused");
+        if (circuit) await recordModelHealth(spec.service, permit!, !["refused", "budget"].includes(failureKind(failure)));
         throw failure;
       }
       if (circuit) await recordModelHealth(spec.service, permit!, false);
+      await clearProviderProbe(capacityKey);
       let json: Record<string, unknown>;
       try {
         json = JSON.parse(text);

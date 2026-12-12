@@ -3,6 +3,7 @@
 // readers refresh for the latest head — on phones also by tapping the tab again. The paged lists
 // (DayList) share its day header and slot.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Link } from "../../lib/link";
 import { useLocation, useNavigation } from "react-router";
 import { Collapse } from "../../components/ui/Presence";
 import { ToggleChip } from "../../components/ui/Controls";
@@ -377,7 +378,7 @@ export function Timeline({ initial, filters }: { initial: TimelineResponse; filt
               <EmptyState title={t("没有未读的精选内容", "No unread top picks")}>{t("关掉「只看未读」可以看到全部内容。", "Turn off “Unread only” to see everything.")}</EmptyState>
             )
           ) : (
-            <EmptyState title={t("这个筛选下还没有精选内容", "No top picks match this filter yet")}>{t("换个类别看看，或者去全部动态里找找。", `Try another category, or browse All ${SITE.subject} News.`)}</EmptyState>
+            <EmptyState title={t("这个筛选下还没有精选内容", "No top picks match this filter yet")} action={<Link to={listPath("/all", filterParams(filters))} className="text-ui-label font-medium text-accent hover:underline">{t("查看相关全部动态", "Browse related news")}</Link>}>{t("换个类别看看，或者去全部动态里找找。", `Try another category, or browse All ${SITE.subject} News.`)}</EmptyState>
           )}
         </div>
       )}

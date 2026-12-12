@@ -1,3 +1,4 @@
+import { loadRootModuleData } from "./lib/module-data";
 import {
   isRouteErrorResponse, Links, Meta, Outlet, Scripts, ScrollRestoration, useLoaderData, useLocation, useNavigation, useRevalidator, useRouteError, useRouteLoaderData, type ShouldRevalidateFunction,
 } from "react-router";
@@ -17,7 +18,7 @@ import { BackToTop, NavigationProgress, refreshAsked } from "./components/shell/
 import { EnglishHint } from "./components/shell/EnglishHint";
 import { buttonClass } from "./components/ui/Controls";
 import { rememberPage, APPEARANCE_BOOT_SCRIPT, THEME_COLOR, useAppearanceSync } from "./lib/local-state";
-import { documentRead } from "./lib/api.server";
+import { loadOr404, documentRead } from "./lib/api.server";
 import { useHydrated, useHydratedFlag } from "./lib/hydration";
 import { titled } from "./lib/seo";
 import { webModules } from "./site-modules";
@@ -32,12 +33,13 @@ export const links: Route.LinksFunction = () => [
 ];
 
 /** The release rendering this document: once a newer one is deployed, a render error reloads the page (entry.client). */
-export function loader({ request, context }: Route.LoaderArgs) {
+export async function loader({ request, context }: Route.LoaderArgs) {
   for (const m of webModules()) {
     const headers = m.root?.documentHeaders?.(request);
     if (headers) context.set(documentRead, { ...context.get(documentRead), ...headers });
   }
-  return { changelogVersion: latestVersion, release: process.env.AIHOT_RELEASE ?? null };
+  const modules = await loadRootModuleData(request, webModules(), (path, signal) => loadOr404(path, { signal }));
+  return { changelogVersion: latestVersion, release: process.env.AIHOT_RELEASE ?? null, modules };
 }
 
 export const shouldRevalidate: ShouldRevalidateFunction = () => false;
@@ -132,7 +134,7 @@ export default function App() {
     document.addEventListener("touchstart", noop, { passive: true });
     return () => document.removeEventListener("touchstart", noop);
   }, []);
-  // Module admin pages (ModulePage.admin) have their own chrome.
+  // The admin pages, the engine's and the modules', have their own chrome.
   if (pathname === "/admin" || pathname.startsWith("/admin/")) return <Outlet />;
   return (
     <>

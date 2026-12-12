@@ -586,7 +586,7 @@ test("analysis merges unselected structure+summary on a shared model, runs selec
       const done = assert.rejects(runAnalysis(article), error => error === (failure ?? written));
       await scored.promise;
       await new Promise(resolve => setImmediate(resolve));
-      assert.equal(calls.filter(p => p === "score_article").length, 1, "out-of-band score early-stops after 1 vote");
+      assert.equal(calls.filter(p => p === "score_article").length, 2, "9BTC always waits for both votes");
       assert.ok(calls.includes("structure_article"));
       assert.deepEqual(calls.filter(p => p === "understand_article"), ["understand_article"], "selected structure and understand run concurrently");
       if (failure) structure.reject(failure);
@@ -596,14 +596,18 @@ test("analysis merges unselected structure+summary on a shared model, runs selec
     }
     score = 0;
     calls = [];
+    assert.equal((await runAnalysis(article)).writing, null);
+    assert.deepEqual(calls, ["prefilter_article", "score_article", "score_article"]);
+    score = 40;
+    calls = [];
     scored = Promise.withResolvers();
     await assert.rejects(runAnalysis(article), error => error === written);
-    assert.deepEqual(calls, ["prefilter_article", "score_article", "structure_summarize_article"]);
+    assert.deepEqual(calls, ["prefilter_article", "score_article", "score_article", "structure_summarize_article"]);
 
     // 2. Split models (admin override): score and structure still overlap in parallel, and only successful structure allows writing.
     splitModels = true;
     for (const failure of [new Error("structure failed"), new ProviderRejectedError("content_filter", 400, false), null]) {
-      for (score of [0, 100]) {
+      for (score of [40, 100]) {
         calls = [];
         structure = Promise.withResolvers();
         scored = Promise.withResolvers();
@@ -616,29 +620,22 @@ test("analysis merges unselected structure+summary on a shared model, runs selec
         if (failure) structure.reject(failure);
         else structure.resolve({data:{subjects: [], tags: [], scope: "single"}});
         await done;
-        assert.deepEqual(writing(), failure ? [] : [score ? "understand_article" : "summarize_article"]);
+        assert.deepEqual(writing(), failure ? [] : [score > 50 ? "understand_article" : "summarize_article"]);
       }
     }
   `], {timeout: 10_000, stdio: "pipe"});
 });
 
-test("critical-band scoring early-stops outside [threshold - 12, threshold + 12] and fails closed on incomplete in-band votes", async () => {
-  const { SCORE_CRITICAL_BAND, scoreNeedsSecondVote, scoresAtThreshold, scoresSelect, shownScore, STRUCTURE_SUMMARIZE_SYSTEM } = await import("@aihot/backend/editorial/analyze");
+test("9BTC needs two scores even outside the critical band and keeps writing deterministic", async () => {
+  const { scoresAtThreshold, scoresSelect, shownScore, STRUCTURE_SUMMARIZE_SYSTEM } = await import("@aihot/backend/editorial/analyze");
   const { buildWritingDirectives } = await import("@aihot/backend/editorial/writing");
   const { selectionThresholdMetrics } = await import("../scripts/eval-selection-core.ts");
-  assert.equal(SCORE_CRITICAL_BAND, 12);
   const T = 60;
-  assert.equal(scoreNeedsSecondVote(T - 13, T), false);
-  assert.equal(scoreNeedsSecondVote(T - 12, T), true);
-  assert.equal(scoreNeedsSecondVote(T, T), true);
-  assert.equal(scoreNeedsSecondVote(T + 12, T), true);
-  assert.equal(scoreNeedsSecondVote(T + 13, T), false);
-
   const mk = (values: number[], threshold = T, refused = false) => ({ model: "m", threshold, values, receiptIds: values.map((_, i) => i + 1), reused: false, ...(refused ? { refused: true } : {}) });
-  // Out-of-band single-vote early stop.
-  assert.equal(shownScore(mk([T + 13])), T + 13);
-  assert.equal(scoresSelect(mk([T + 13])), true);
-  assert.equal(shownScore(mk([T - 13])), T - 13);
+  // One score never suffices.
+  assert.equal(shownScore(mk([T + 13])), null);
+  assert.equal(scoresSelect(mk([T + 13])), false);
+  assert.equal(shownScore(mk([T - 13])), null);
   assert.equal(scoresSelect(mk([T - 13])), false);
   // In-band single vote without 2nd vote must fail closed.
   assert.equal(shownScore(mk([T])), null);
@@ -654,9 +651,9 @@ test("critical-band scoring early-stops outside [threshold - 12, threshold + 12]
   assert.equal(shownScore(mk([T + 20], T, true)), null);
   assert.equal(scoresSelect(mk([T + 20], T, true)), false);
 
-  // Threshold sweep projects raw 2-vote runs onto each swept threshold's exact critical band
+  // Threshold sweep projects raw 2-vote runs onto each swept threshold
   // and marks incomplete 1-vote in-band cases unavailable rather than falsely rejected.
-  assert.deepEqual(scoresAtThreshold(mk([74, 82], 60), 60)?.values, [74]);
+  assert.deepEqual(scoresAtThreshold(mk([74, 82], 60), 60)?.values, [74, 82]);
   assert.deepEqual(scoresAtThreshold(mk([74, 82], 60), 76)?.values, [74, 82]);
   const sweepFull = selectionThresholdMetrics([{ gold: "select", available: true, passed: true, scores: mk([74, 82], 60) }], 76);
   assert.equal(sweepFull.sel, 1, "raw 2-vote [74, 82] selects at swept threshold 76");

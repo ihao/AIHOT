@@ -1,3 +1,4 @@
+import { PAID_FEATURES } from "@aihot/site";
 import { pollFor } from "./poll.ts";
 // Event grouping invariants: an editor's decision made while the model is deciding stands; a
 // revision keeps its membership without asking the model; an explicit regroup drops the automatic
@@ -104,7 +105,7 @@ async function report(suffix: string, title = FACT_TITLE, summary = "摘要", pu
     sourceId, url: `https://example.com/events-${T}-${suffix}`, title: rawTitle ?? (title === FACT_TITLE ? `Model launch ${T} ${suffix}` : title), bodyText: "A new model.", bodyStatus: "ok", via: "fetch", publishedAt,
   });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
-            VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, ${summary}, 80, false, ${sql.json({ fact: { title, subject: "测试", action: "发布", object: "模型" } })})`;
+            VALUES (${articleId}, 1, 'rule', 'pass', 'infrastructure', ${title}, ${summary}, 80, false, ${sql.json({ fact: { title, subject: "测试", action: "发布", object: "模型" } })})`;
   await publishArticle(articleId);
   return articleId;
 }
@@ -114,6 +115,8 @@ async function setScope(articleId: string, scope: "single" | "composite", fact: 
 }
 
 before(async () => {
+  // Exercise optional independent-echo comparisons using only this file’s mock provider.
+  PAID_FEATURES.readerCardComparison = true;
   await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES (${SOURCE}, 'Test events', 'rss', 'T1', 'editorial', '2100-01-01')`;
   const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${FACT_TITLE}, now(), now()) RETURNING id`;
   storyId = story!.id;
@@ -125,7 +128,7 @@ before(async () => {
             VALUES (${storyId}, ${first}, ${`source:${SOURCE}`}, ${SOURCE}, 'editorial', now() - interval '1 minute')`;
   await ageRoot(first, 80);
 });
-after(async () => {
+after(async () => { PAID_FEATURES.readerCardComparison = false;
   await provider.close();
   await embeddings.close();
   await stopBoss();

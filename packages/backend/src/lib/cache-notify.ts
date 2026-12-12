@@ -2,7 +2,7 @@
 // Notifications emitted inside a transaction are delivered by PostgreSQL atomically on COMMIT,
 // so origin HTTP caches in api and web evict changed or withdrawn content before or as CDN purge runs.
 import postgres from "postgres";
-import { STATIC_CACHE_SCOPES, type PublicCacheScope } from "@aihot/contracts/http-cache";
+import { LEADERBOARD_NEWS_SCOPE, STATIC_CACHE_SCOPES, type PublicCacheScope } from "@aihot/contracts/http-cache";
 import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
 
@@ -36,6 +36,7 @@ export function matchesCacheScope(scope: string, interested: ReadonlySet<string>
   if (scope.startsWith("article:")) return matchArticle || scope === "article:";
   if (scope.startsWith("content-wide:")) return matchArticle || scope === "content-wide:";
   if (scope.startsWith("reset:")) return scope === "reset:";
+  if (LEADERBOARD_NEWS_SCOPE.test(scope)) return matchesCacheScope("leaderboard", interested, matchArticle);
   // Empty, "all", and future scopes evict every read model.
   return !namedScopes.has(scope);
 }
@@ -55,19 +56,40 @@ export function dispatchLocalCacheInvalidation(scope: string): void {
   }
 }
 
-const localBroadcasters = new Set<(scope: string) => void>();
+const localBroadcasters = new Set<(scope: string, snapshotVersion?: string) => void>();
 
-/** Register an in-process cache invalidation listener for local snapshot switches independent of PG LISTEN. */
-export function registerLocalCacheBroadcaster(fn: (scope: string) => void): () => void {
+/** Register an SSE broadcaster for local snapshot version switches independent of PG LISTEN. */
+export function registerLocalCacheBroadcaster(fn: (scope: string, snapshotVersion?: string) => void): () => void {
   localBroadcasters.add(fn);
   return () => localBroadcasters.delete(fn);
 }
 
-/** Notify in-process HTTP/SSR caches of a local snapshot switch without DB access. */
-export function broadcastLocalCacheScope(scope: string): void {
+/** Broadcast a scope invalidation (and optional new snapshot version) to local HTTP/SSR caches without DB access. */
+export function broadcastLocalCacheScope(scope: string, snapshotVersion?: string): void {
   for (const fn of localBroadcasters) {
-    try { fn(scope); } catch { /* isolated */ }
+    try { fn(scope, snapshotVersion); } catch { /* isolated */ }
   }
+}
+
+const snapshotVersionProviders = new Map<string, () => string | null>();
+
+/** Expose the active immutable snapshot version for a scope over loopback SSE handshakes. */
+export function registerSnapshotVersionProvider(scope: string, read: () => string | null): () => void {
+  snapshotVersionProviders.set(scope, read);
+  return () => {
+    if (snapshotVersionProviders.get(scope) === read) snapshotVersionProviders.delete(scope);
+  };
+}
+
+export function currentSnapshotVersions(): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const [scope, read] of snapshotVersionProviders) {
+    try {
+      const version = read();
+      if (version) out.push([scope, version]);
+    } catch { /* isolated */ }
+  }
+  return out;
 }
 
 /** Emit a cache invalidation scope (atomically on COMMIT when `db` is a transaction). */

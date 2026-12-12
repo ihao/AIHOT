@@ -1,16 +1,13 @@
 // analyzeArticle: the judging and writing steps, each with its own prompt from the industry pack
 // (industry/prompts/):
-// Without material (only a title) or a displayable original post, the item waits for a new material
-// revision before any step.
-//   1. prefilter: does the material belong to this industry at all (wide recall). Only BLOCK stops an
-//      item; a BLOCK on an original post without text counts as UNKNOWN;
-//   2. score: one score first, plus a second independent score when the first falls within the critical
-//      band around the source's threshold (`[threshold - 12, threshold + 12]`, industry/selection.ts);
-//   3. structure + writing: selected items run structure and full content understanding (`reason_zh` is
-//      only shown on selected items); unselected items run a single merged structure+summary call when
-//      both steps share a model, or separate structure and summary calls otherwise (a short post the
-//      outage backup answered takes its copy from the short-post prompt). Copy that uses a
-//      word the site keeps from readers (industry/wording.ts) goes back once to change only those.
+//   1. prefilter: only PASS proceeds. UNKNOWN waits for a new material revision; a BLOCK given
+//      while material is missing counts as UNKNOWN, never permission to write or publish;
+//   2. score: two independent scores against the source tier's threshold (industry/selection.ts) decide 精选;
+//   3. structure: category, tags, subjects and the current news fact, beside scoring;
+//   4. writing, once the structure is in: the Chinese title, summary and reason by the content
+//      understanding for selected and near-selected items, by the cheaper title/summary prompts for
+//      other admitted items. Scores below the public floor buy no writing; admitted copy with a word
+//      from industry/wording.ts goes back once to change only those words.
 // Material with only a title or a feed summary has its article page fetched before it is judged.
 import { describePublicationTime } from "../sources/dates.ts";
 import { z } from "zod";
@@ -57,19 +54,8 @@ export const ANALYZE_PROMPT_VERSION = Object.values(PROMPT_VERSIONS).join("+");
 
 // Scoring
 
-/** Maximum independent score calls per article; a second vote runs only inside the critical band around threshold. */
+/** 9BTC requires two independent votes even far from the threshold. */
 export const SCORE_CALLS = 2;
-
-/**
- * Half-width of the critical band around the source's selection threshold (`[threshold - 12, threshold + 12]`).
- * Outside this band a single score decides immediately instead of running a second independent vote.
- */
-export const SCORE_CRITICAL_BAND = 12;
-
-/** Whether the first score sits close enough to the source's threshold to require a second independent vote. */
-export function scoreNeedsSecondVote(firstScore: number, threshold: number): boolean {
-  return Math.abs(firstScore - threshold) <= SCORE_CRITICAL_BAND;
-}
 
 /**
  * The threshold on the mean score for a source (industry/selection.ts): its tier's, raised to its
@@ -82,7 +68,7 @@ export function selectionThreshold(source: { tier: string; selectionClass?: stri
   return Math.max(tier, (source.selectionClass && SELECTION.classes[source.selectionClass]?.threshold) || 0);
 }
 
-/** Kept exported for callers reading the industry pack's missed-story score floor; writing itself uses `scoresSelect`. */
+/** Use full understanding above this mean even when the story narrowly misses selection. */
 export const UNDERSTAND_FLOOR = SELECTION.understandFloor;
 
 /** Call parameters of the score step, unless the model sets its own (the site's preset, `scoreCall`). */
@@ -249,7 +235,7 @@ export function waitsForPage(a: AnalyzeInputArticle): boolean {
   return a.bodyStatus === "pending" && !a.bodyText && !a.xPost && pageFetchable(a.url, a.source.kind);
 }
 
-type StepOpts = { attemptTag?: string; scoreModel?: string; allVotes?: boolean };
+type StepOpts = { attemptTag?: string; scoreModel?: string };
 type ReceiptObserver = (receiptId: number) => void;
 
 /** A stopping worker finishes the stage it is in, never starts the next. */
@@ -308,8 +294,7 @@ async function runScores(
   const values: number[] = [];
   const receiptIds: number[] = [];
   let reused = true;
-  // One after the other: early-stop after vote 1 outside [threshold - 12, threshold + 12]; inside the band
-  // vote 2 runs next so the provider can reuse its cached prompt.
+  // Distinct receipt tags keep both votes independent across retries.
   for (let i = 0; i < SCORE_CALLS; i++) {
     checkAnalysisRunning();
     try {
@@ -330,7 +315,6 @@ async function runScores(
       if (providerContentRefused(error)) return { model, threshold, values, receiptIds, reused: false, refused: true };
       throw error;
     }
-    if (i === 0 && !opts.allVotes && !scoreNeedsSecondVote(values[0]!, threshold)) break;
   }
   return { model, threshold, values, receiptIds, reused };
 }
@@ -525,27 +509,21 @@ export function awaitsMaterial(a: AnalyzeInputArticle): boolean {
   return missingEvidence(a) && !originalPostCopy(a.xPost, a.url);
 }
 
-/**
- * Projects a recorded score run onto `threshold` under the production critical-band rule:
- * outside `[threshold - 12, threshold + 12]` only vote 1 decides; inside the band both votes are required.
- */
+/** Re-evaluate the same two independent votes at the requested threshold. */
 export function scoresAtThreshold(scores: AnalysisRun["scores"], threshold: number): AnalysisRun["scores"] {
-  if (!scores || scores.refused || scores.values.length === 0) return scores;
-  const values = scoreNeedsSecondVote(scores.values[0]!, threshold)
-    ? scores.values.slice(0, SCORE_CALLS)
-    : scores.values.slice(0, 1);
-  return { ...scores, threshold, values };
+  return scores ? { ...scores, threshold } : null;
 }
 
-/** Valid complete score list (either two votes, or one early-stopped vote outside the critical band); null when refused or incomplete. */
 function completeScores(scores: AnalysisRun["scores"]): number[] | null {
-  if (!scores || scores.refused) return null;
-  if (scores.values.length === SCORE_CALLS) return scores.values;
-  if (scores.values.length === 1 && !scoreNeedsSecondVote(scores.values[0]!, scores.threshold)) return scores.values;
-  return null;
+  return scores && !scores.refused && scores.values.length === SCORE_CALLS ? scores.values : null;
 }
 
-/** The score shown: floored mean of completed votes (single early-stopped score or mean of two votes). */
+function needsUnderstanding(scores: AnalysisRun["scores"]) {
+  const values = completeScores(scores);
+  return scoresSelect(scores) || !!values && values.reduce((sum, v) => sum + v, 0) > UNDERSTAND_FLOOR * SCORE_CALLS;
+}
+
+/** The score shown is the floored mean. */
 export function shownScore(scores: AnalysisRun["scores"]): number | null {
   const values = completeScores(scores);
   if (!values) return null;
@@ -580,7 +558,8 @@ export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}, p
   // Missing article text waits for a later revision, before any paid step; displayable original posts keep their judgement.
   if (awaitsMaterial(a)) return { prefilter: null, scores: null, writing: null, structure: null };
   const prefilter = await runSelectionPrefilter(a, opts);
-  if (prefilter.label === "BLOCK") return { prefilter, scores: null, writing: null, structure: null };
+  // Missing article text waits for a later revision; displayable original posts keep their judgement.
+  if (prefilter.label !== "PASS") return { prefilter, scores: null, writing: null, structure: null };
   const original = originalPostCopy(a.xPost, a.url);
   const failClosedRefusal = Boolean(editorialPolicy().reviewAnalysis);
 
@@ -591,10 +570,10 @@ export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}, p
     // Score first so unselected articles merge structure + summary into one high-cache model call,
     // while refused scores skip structure altogether and selected articles run structure and understand in parallel.
     const scores = await runSelectionScores(a, opts);
-    if (failClosedRefusal && scores?.refused) {
+    if ((shownScore(scores) ?? -1) < SELECTION.publicFloor) {
       return { prefilter, scores, writing: null, structure: null };
     }
-    if (scoresSelect(scores)) {
+    if (needsUnderstanding(scores)) {
       // Writing checks the material itself and is never handed the structure's extracted conclusions.
       const [structureRes, understoodRes] = await Promise.allSettled([
         runStructure(a, opts),
@@ -638,8 +617,8 @@ export async function runAnalysis(a: AnalyzeInputArticle, opts: StepOpts = {}, p
     return { prefilter, scores, writing: null, structure: structure.status === "fulfilled" ? structure.value : null };
   }
   if (structure.status === "rejected") throw structure.reason;
-  // Only selected articles run full content understanding (`reason_zh` is never displayed on unselected items).
-  const understood = !original && scoresSelect(scores) ? await runUnderstand(a, opts, preloadedImages) : undefined;
+  if ((shownScore(scores) ?? -1) < SELECTION.publicFloor) return { prefilter, scores, writing: null, structure: structure.value };
+  const understood = !original && needsUnderstanding(scores) ? await runUnderstand(a, opts, preloadedImages) : undefined;
   if (failClosedRefusal && understood === null) {
     return {
       prefilter,
@@ -661,7 +640,9 @@ export function normalizeAnalysis(run: AnalysisRun) {
   const titleZh = collapseWhitespace(run.writing?.titleZh ?? "");
   const summaryZh = (run.writing?.summaryZh ?? "").trim();
   // Original posts can consist entirely of media. Model-written copy still needs a title and summary.
-  const relevance = label === "BLOCK" ? "block" : !run.writing || !titleZh || (!summaryZh && run.writing.kind !== "verbatim") ? "unknown" : "pass";
+  const relevance = label === "BLOCK" ? "block" : label !== "PASS" || !run.writing || !titleZh || (!summaryZh && run.writing.kind !== "verbatim") ? "unknown" : "pass";
+  // Selected when the two scores add up to twice the tier threshold; the mean, floored, is the score
+  // shown (it never decides a half point on its own).
   const values = run.scores && !run.scores.refused ? run.scores.values : null;
   const score = shownScore(run.scores);
   const threshold = run.scores?.threshold ?? null;
@@ -713,6 +694,12 @@ export interface AnalyzeResult {
 export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Promise<AnalyzeResult | null> {
   const input = await loadAnalyzeInput(articleId);
   if (!input) return null;
+  // Extraction carries no new paid tag. Snapshot the retained request identity before any paid step.
+  const [request] = await sql<{ processing_attempt_tag: string | null }[]>`
+    SELECT processing_attempt_tag FROM articles WHERE id = ${articleId} AND revision = ${input.revision}`;
+  if (!request) return { analysisId: null, stale: true, output: null, receiptIds: [], reused: true };
+  const attemptTag = opts.attemptTag ?? request.processing_attempt_tag ?? undefined;
+  if (request.processing_attempt_tag !== (attemptTag ?? null)) return { analysisId: null, stale: true, output: null, receiptIds: [], reused: true };
   // Its page first; extraction queues the analysis again (normally the queue already routed it there).
   if (waitsForPage(input)) return { analysisId: null, stale: false, needsBody: true, output: null, receiptIds: [], reused: true };
   const reviewer = editorialPolicy().reviewAnalysis;
@@ -720,7 +707,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
   let stepRefused = false;
   let run: AnalysisRun;
   try {
-    run = await runAnalysis(input, opts, preloadedImages);
+    run = await runAnalysis(input, { ...opts, attemptTag }, preloadedImages);
   } catch (error) {
     if (!reviewer || !providerContentRefused(error)) throw error;
     stepRefused = true;
@@ -736,7 +723,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
     const reviewed = await reviewer({
       articleId,
       revision: input.revision,
-      attemptTag: opts.attemptTag,
+      attemptTag,
       channel: channelOf(input.source.kind, !!input.xPost),
       siteFulltext: input.source.siteFulltext,
       browseFloor: SELECTION.browseFloor,
@@ -795,8 +782,13 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
     ...(reviewMeta ? { review: reviewMeta } : {}),
   };
   const committed = await sql.begin(async (tx) => {
-    const [current] = await tx<{ revision: number }[]>`SELECT revision FROM articles WHERE id = ${articleId} FOR UPDATE`;
-    const stale = !current || current.revision !== input.revision;
+    const [current] = await tx<{ revision: number; processing_attempt_tag: string | null }[]>`SELECT revision, processing_attempt_tag FROM articles WHERE id = ${articleId} FOR UPDATE`;
+    const stale = !current || current.revision !== input.revision || current.processing_attempt_tag !== (attemptTag ?? null);
+    if (current?.revision === input.revision && current.processing_attempt_tag !== (attemptTag ?? null)) {
+      // Keep the obsolete paid responses, but never make their judgement newer than this request's successor.
+      for (const id of receiptIds) await completeReceipt(tx, id);
+      return { analysisId: null, stale: true };
+    }
     const [row] = await tx<{ id: number }[]>`
       INSERT INTO analyses (article_id, input_revision, origin, model, prompt_version, receipt_ids, relevance, category, tags,
         subjects, title_zh, summary_zh, reason_zh, score, selected, output)
@@ -806,7 +798,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
       RETURNING id`;
     for (const id of receiptIds) await completeReceipt(tx, id);
     if (!stale) {
-      await tx`UPDATE articles SET processing_state = ${out.relevance === "block" ? "blocked" : "analyzed"}, processing_error = NULL WHERE id = ${articleId}`;
+      await tx`UPDATE articles SET processing_state = ${out.relevance === "block" ? "blocked" : "analyzed"}, processing_error = NULL, manual_processing = false WHERE id = ${articleId}`;
       await syncArticleEventCopyTx(tx, articleId);
     }
     return { analysisId: row!.id, stale };

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "beforeTableCount": 58,
+  "afterTableCount": 62,
+  "newTableCount": 4,
+  "expectedMigrationAdditions": 95,
+  "mismatchCount": 0,
+  "mismatches": []
+}

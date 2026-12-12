@@ -1,3 +1,4 @@
+import { isModelRequest } from "../providers/model-cost.ts";
 // Runs view: task timeline, queue backlog, source lag, error classes, process
 // heartbeats, and the receipts and deliveries whose outcome needs an operator (resolved in
 // operations/recover.ts and notify/deliver.ts).
@@ -63,7 +64,7 @@ export async function runsOverview(): Promise<Runs> {
         AND (health = 'failing' OR next_fetch_at < now() - interval '30 minutes' OR last_ok_at < now() - make_interval(mins => greatest(interval_minutes * 6, 360)))
       ORDER BY health = 'failing' DESC, next_fetch_at, id LIMIT 60`,
     sql<{ status: string; n: number }[]>`SELECT status, count(*)::int AS n FROM receipts WHERE created_at > now() - interval '7 days' GROUP BY 1 ORDER BY 1`,
-    sql<Runs["receipts"]["issues"]>`
+    sql<Omit<Runs["receipts"]["issues"][number], "requiresBillingConfirmation">[]>`
       SELECT id, service, model, purpose, subject, status, attempts, left(error, 240) AS error, created_at, updated_at FROM receipts
       WHERE ${awaitingRelease()} OR (status = 'failed' AND updated_at > now() - interval '3 days') OR (status = 'pending' AND updated_at < now() - interval '15 minutes')
       ORDER BY status = 'unknown' DESC, updated_at DESC, id DESC LIMIT 40`,
@@ -96,7 +97,9 @@ export async function runsOverview(): Promise<Runs> {
     failedJobs,
     grouping: groupingOverview(grouping, now),
     lagging,
-    receipts: { counts: Object.fromEntries(receipts.map((r) => [r.status, r.n])), issues: receiptIssues },
+    receipts: { counts: Object.fromEntries(receipts.map((r) => [r.status, r.n])), issues: receiptIssues.map(r => ({
+      ...r, requiresBillingConfirmation: isModelRequest(r) || r.purpose === "verification_benchmark",
+    })) },
     deliveries,
     errors,
     retrying: { count: retrying?.n ?? 0, next: retrying?.next ?? null },

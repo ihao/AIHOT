@@ -60,7 +60,7 @@ const api = fakeApi((url, res) => {
 before(async () => {
   const started = await Promise.allSettled([
     startWebServer(api).then((w) => { web = w; origin = w.origin; }),
-    chromium.launch({ channel: "chromium" }).then((b) => { chrome = b; }),
+    chromium.launch({ chromiumSandbox: true, channel: "chromium" }).then((b) => { chrome = b; }),
   ]);
   for (const result of started) if (result.status === "rejected") throw result.reason;
 });

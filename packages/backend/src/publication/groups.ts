@@ -7,6 +7,7 @@ import type { GroupReportsResponse } from "@aihot/contracts/site";
 import { sql } from "../db.ts";
 import { categoryCondition, channelCondition, tagCondition } from "./items.ts";
 import { evidenceCondition, listedCondition } from "./scope.ts";
+import { ingestionQuoteView, type IngestionQuoteRow } from "./market.ts";
 import { publicSourceName } from "./rules.ts";
 
 export interface GroupReportsQuery {
@@ -39,10 +40,13 @@ registerLocalCacheInvalidator((scope) => {
 });
 
 async function read(q: GroupReportsQuery, now: Date): Promise<GroupReportsResponse | null> {
-  const members = await sql<{ id: string; title: string; timeline_at: Date; url: string; source_id: string; source_name: string }[]>`
-    SELECT DISTINCT p.article_id AS id, p.title, p.timeline_at, p.url, s.id AS source_id, s.name AS source_name
+  const members = await sql<({ id: string; title: string; timeline_at: Date; url: string; source_id: string; source_name: string } & IngestionQuoteRow)[]>`
+    SELECT DISTINCT p.article_id AS id, p.title, p.timeline_at, p.url, s.id AS source_id, s.name AS source_name, a.ingested_at,
+      bq.price_usd AS btc_price_usd, bq.quoted_at AS btc_quoted_at, bq.fetched_at AS btc_fetched_at
     FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
     JOIN sources s ON s.id = p.source_id
+    JOIN articles a ON a.id = p.article_id
+    LEFT JOIN btc_usd_quotes bq ON bq.id = a.btc_quote_id
     WHERE f.public_id IN ${sql([q.factPublicId, ...(q.also ?? [])])} AND ${evidenceCondition()} AND ${listedCondition(now)}
       ${channelCondition(q.channel)} ${categoryCondition(q.category)} ${tagCondition(q.tag)}
     ORDER BY p.timeline_at DESC, p.article_id ASC
@@ -51,6 +55,7 @@ async function read(q: GroupReportsQuery, now: Date): Promise<GroupReportsRespon
   return {
     factId: q.factPublicId,
     reports: members.map((m) => ({
+      btcAtIngestion: ingestionQuoteView(m),
       id: m.id,
       title: m.title,
       source: { id: m.source_id, name: publicSourceName(m.source_name) },

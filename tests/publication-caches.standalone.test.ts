@@ -166,16 +166,16 @@ test("the listener epoch counts transitions, including a disconnect and reconnec
 });
 
 test("topic matching follows the SQL membership cases and directory order", () => {
-  const topics = ["agent", "meta", "anthropic"].map(slug => findTopic(slug)!);
+  const topics = ["defi", "solana", "ethereum"].map(slug => findTopic(slug)!);
   const cases: Array<[string, string | null, string[], string[]]> = [
-    ["", null, ["Agent"], ["agent"]],
-    ["Anthropic Agent", null, [], []],
-    ["", null, ["entity:anthropic"], ["anthropic"]],
-    ["Unrelated", null, ["entity:anthropic", "entity:openai"], []],
-    ["Unrelated", "ANTHROPIC launches a model", ["entity:anthropic", "entity:openai"], ["anthropic"]],
-    ["Metadata", null, ["entity:meta", "entity:openai"], []],
-    ["发布Meta的新模型", null, ["entity:meta", "entity:openai"], ["meta"]],
-    ["Future", null, ["Agent", "entity:anthropic"], ["anthropic", "agent"]],
+    ["", null, ["DeFi"], ["defi"]],
+    ["Ethereum DeFi", null, [], []],
+    ["", null, ["entity:ethereum"], ["ethereum"]],
+    ["Unrelated", null, ["entity:ethereum", "entity:bitcoin"], []],
+    ["Unrelated", "ETHEREUM launches a model", ["entity:ethereum", "entity:bitcoin"], ["ethereum"]],
+    ["Solanadata", null, ["entity:solana", "entity:bitcoin"], []],
+    ["发布Solana的新模型", null, ["entity:solana", "entity:bitcoin"], ["solana"]],
+    ["Future", null, ["DeFi", "entity:ethereum"], ["ethereum", "defi"]],
   ];
   for (const [title, originalTitle, tags, expected] of cases) {
     assert.deepEqual(matchTopicSlugs({ title, originalTitle, tags }, topics), expected);

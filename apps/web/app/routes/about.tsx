@@ -33,6 +33,7 @@ export async function loader({ request }: { request: Request }) {
 export function meta({ location }: Route.MetaArgs) {
   const locale = localeOf(location.pathname);
   const t = translator(locale);
+  const organization = organizationLd();
   return pageMeta({
     locale,
     title: t(SEO_TITLES.about, ENGLISH?.seoTitles.about ?? SEO_TITLES.about),
@@ -41,7 +42,7 @@ export function meta({ location }: Route.MetaArgs) {
     path: "/about",
     image: "/og/pages/about.png",
     jsonLd: [
-      organizationLd(),
+      ...(organization ? [organization] : []),
       breadcrumbLd([{ name: SITE.name, path: "/" }, { name: L(`关于 ${SITE.name}`, `About ${SITE.name}`), path: "/about" }], locale),
     ],
   });

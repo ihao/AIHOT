@@ -49,7 +49,7 @@ let chrome: Browser;
 let safari: Browser;
 before(async () => {
   web = await startWebServer(api);
-  chrome = await chromium.launch({ channel: "chromium" });
+  chrome = await chromium.launch({ chromiumSandbox: true, channel: "chromium" });
   safari = await webkit.launch();
 });
 after(async () => { await chrome?.close(); await safari?.close(); await web?.stop(); });

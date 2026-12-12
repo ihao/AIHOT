@@ -1,28 +1,27 @@
-// Unified pre-compressed origin HTTP response cache for apps/api (API routes + embedded Web SSR):
+import { isApiOwned } from "@aihot/contracts/http-policy";
+// Pre-compressed origin HTTP response cache for apps/api:
 // - Bounded LRU with on-demand Brotli and Gzip representations
 // - In-flight singleflight coalescing (including when the first caller sends If-None-Match)
-// - Sub-millisecond 304 short-circuit without DB, SSR, serialization or hashing
+// - Sub-millisecond 304 short-circuit without DB, serialization or hashing
 // - Exact remaining TTL preservation (recomputes Date, s-maxage, max-age on every hit; never restarts edge TTL)
-// - Instant invalidation via PostgreSQL LISTEN/NOTIFY and local disk-snapshot broadcasts in the same process
+// - Instant cross-process invalidation via PostgreSQL LISTEN/NOTIFY + loopback SSE push to apps/web
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import type { IncomingMessage } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { ResponseStore, dueForRefresh, type CachedResponse, type PendingResponse } from "@aihot/contracts/response-cache";
 import { promisify } from "node:util";
 import { brotliCompress, constants as zlibConstants, gzip } from "node:zlib";
 import {
   canonicalCachePath,
-  isFailOpenReadPath,
-  originCacheKey,
-  pageCacheKey,
   parseCacheLifetime,
   rewriteCacheControl,
   selectContentEncoding,
-  type ParsedCacheLifetime,
+  originCacheKey,
   type PrecompressedEncoding,
+  type ParsedCacheLifetime,
 } from "@aihot/contracts/http-cache";
-import { isApiOwned, isPrivatePage } from "@aihot/contracts/http-policy";
 import {
+  currentSnapshotVersions,
   dispatchLocalCacheInvalidation,
   listenPublicCache,
   registerLocalCacheBroadcaster,
@@ -38,6 +37,7 @@ const DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES = 8_000;
 const MAX_ENTRY_BYTES = 4 * 1024 * 1024;
 const MIN_COMPRESS_BYTES = 1_024;
+const SSE_HEARTBEAT_MS = 25_000;
 
 const SKIP_PREFIXES = [
   "/api/admin/",
@@ -47,7 +47,6 @@ const SKIP_PREFIXES = [
   "/api/internal/",
   "/og/",
   "/api/mcp",
-  "/assets/",
 ];
 
 const HOP_BY_HOP_OR_MANAGED = new Set([
@@ -107,8 +106,7 @@ export interface OriginCacheOptions {
 
 export interface OriginCacheHandle {
   invalidate(scope: string): void;
-  setActive(active: boolean): void;
-  stats(): { entries: number; bytes: number; active: boolean };
+  stats(): { entries: number; bytes: number; sseClients: number; active: boolean };
 }
 
 export function isLoopbackDirect(req: FastifyRequest): boolean {
@@ -119,47 +117,14 @@ export function isLoopbackDirect(req: FastifyRequest): boolean {
 function normalizeUrl(rawUrl: string): { key: string | null; pathname: string; actorExit: "rss" | "skill" | null } {
   const qi = rawUrl.indexOf("?");
   const rawPathname = qi >= 0 ? rawUrl.slice(0, qi) : rawUrl;
-  const search = qi < 0 ? "" : rawUrl.slice(qi);
   const pathname = canonicalCachePath(rawPathname);
   const actorExit: "rss" | "skill" | null = /^\/(?:en\/)?feed(?:\.xml|\/|$)/.test(pathname)
     ? "rss"
     : pathname.startsWith("/aihot-skill/")
       ? "skill"
       : null;
-
-  if (!rawPathname.startsWith("/") || rawPathname.startsWith("//")) {
-    return { key: null, pathname, actorExit };
-  }
-  // Reject non-canonical paths (`.`, `..`, `%2e`, `\`, `#`, etc. that URL parsing normalizes) so
-  // aliased spellings can neither bypass scope-anchored invalidation nor flood the cache.
-  let normalizedPathname: string;
-  try {
-    normalizedPathname = new URL(`http://web.local${rawPathname}`).pathname;
-  } catch {
-    return { key: null, pathname, actorExit };
-  }
-  if (normalizedPathname !== rawPathname) {
-    return { key: null, pathname, actorExit };
-  }
-  if (isApiOwned(pathname)) {
-    return { key: originCacheKey(rawPathname, search), pathname, actorExit };
-  }
-  if (rawPathname.includes("%")) {
-    try {
-      decodeURIComponent(rawPathname);
-    } catch {
-      return { key: null, pathname, actorExit };
-    }
-  }
-  const routePath = pathname.replace(/\.data$/, "");
-  if (isPrivatePage(routePath)) {
-    return { key: null, pathname, actorExit };
-  }
-  // The home loader forwards the reader's entire search to /all, including its original spelling.
-  if (search && /^\/(?:_\.data|en(?:\/|\.data)?)?$/.test(rawPathname) && new URLSearchParams(search).get("q")?.trim()) {
-    return { key: null, pathname, actorExit };
-  }
-  return { key: pageCacheKey(rawPathname, search), pathname, actorExit };
+  const key = originCacheKey(rawPathname, qi < 0 ? "" : rawUrl.slice(qi));
+  return { key, pathname, actorExit };
 }
 
 function isCacheableRequest(req: FastifyRequest, pathname: string): boolean {
@@ -189,8 +154,8 @@ function payloadToBuffer(payload: unknown): Buffer | null {
 }
 
 /**
- * Attaches the unified pre-compressed origin response cache to `app`.
- * Call from `apps/api/src/app.ts` before `app.listen()` / `app.ready()`.
+ * Attaches the pre-compressed origin response cache and loopback SSE invalidation endpoint to `app`.
+ * Call from `apps/api/src/main.ts` (and dedicated cache tests) before `app.listen()` / `app.ready()`.
  */
 export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions = {}): OriginCacheHandle {
   const store = new ResponseStore<CacheEntry>(opts.maxBytes ?? DEFAULT_MAX_BYTES, opts.maxEntries ?? DEFAULT_MAX_ENTRIES);
@@ -198,19 +163,21 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
   const shutdown = new AbortController();
   const missStates = new WeakMap<IncomingMessage, MissState>();
   const servedFromCache = new WeakSet<IncomingMessage>();
+  const sseClients = new Set<ServerResponse>();
   let cacheActive = opts.listenDb === false;
   let everConnected = false;
   let closing = false;
   let unlisten: (() => Promise<void>) | null = null;
-  const canCachePath = (pathname: string) => cacheActive || isFailOpenReadPath(pathname);
-
-  const unbroadcast = registerLocalCacheBroadcaster((scope) => {
-    store.invalidate(scope || "all");
+  const unbroadcast = registerLocalCacheBroadcaster((scope, snapshotVersion) => {
+    const normalized = scope || "all";
+    store.invalidate(normalized);
+    if (snapshotVersion) broadcastRaw(`event: snapshot\ndata: ${normalized}:${snapshotVersion}\n\n`);
+    broadcastRaw(`data: ${normalized}\n\n`);
   });
 
   function maybeRefresh(key: string, entry: CacheEntry, nowMs: number) {
     entry.hits++;
-    if (!canCachePath(entry.pathname) || closing || !dueForRefresh(entry, nowMs, opts.prefreshMinTtlSec ?? 15)
+    if (!cacheActive || closing || !dueForRefresh(entry, nowMs, opts.prefreshMinTtlSec ?? 15)
       || prefreshing.has(key) || prefreshing.size >= 4) return;
     prefreshing.set(key, entry);
     void app.inject({
@@ -221,28 +188,33 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
     }).finally(() => prefreshing.delete(key));
   }
 
+  function broadcastRaw(frame: string): void {
+    for (const res of sseClients) {
+      if (res.writableEnded || res.destroyed) {
+        sseClients.delete(res);
+        continue;
+      }
+      res.write(frame);
+    }
+  }
+
   function invalidate(scope: string): void {
     const normalized = scope || "all";
     if (normalized !== "media-revocations") store.invalidate(normalized);
     opts.onInvalidate?.(normalized);
     dispatchLocalCacheInvalidation(normalized);
+    if (normalized !== "media-revocations") broadcastRaw(`data: ${normalized}\n\n`);
   }
 
-  function setActive(active: boolean): void {
-    if (active) {
-      const wasInactive = !cacheActive;
-      cacheActive = true;
-      opts.onActiveChange?.(true, wasInactive);
-      if (wasInactive) {
-        store.invalidate("all", { preserve: isFailOpenReadPath });
-        dispatchLocalCacheInvalidation("all");
-      }
-    } else {
-      cacheActive = false;
-      opts.onActiveChange?.(false, false);
-      store.invalidate("all", { preserve: isFailOpenReadPath });
-      dispatchLocalCacheInvalidation("all");
+  function closeSseClients(): void {
+    closing = true;
+    shutdown.abort();
+    prefreshing.clear();
+    clearInterval(heartbeat);
+    for (const res of sseClients) {
+      if (!res.writableEnded && !res.destroyed) res.end();
     }
+    sseClients.clear();
   }
 
   function settleMiss(state: MissState, entry: CacheEntry | null): void {
@@ -289,6 +261,42 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
     return true;
   }
 
+  // Loopback-only SSE invalidation stream consumed by apps/web processes.
+  app.get("/api/internal/cache-events", async (req, reply) => {
+    if (!isLoopbackDirect(req)) {
+      return reply.code(404).type("text/plain; charset=utf-8").header("Cache-Control", "no-store").send("Not found");
+    }
+    if (closing) {
+      return reply.code(503).type("text/plain; charset=utf-8").header("Cache-Control", "no-store").send("Shutting down");
+    }
+    reply.hijack();
+    const raw = reply.raw;
+    // Connection: close tells Node to close the socket immediately when preClose ends the stream,
+    // so server.close() never hangs waiting on an idle keep-alive socket during blue/green deploys.
+    raw.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-store",
+      Connection: "close",
+      "X-Accel-Buffering": "no",
+    });
+    const snapshots = currentSnapshotVersions()
+      .map(([scope, version]) => `event: snapshot\ndata: ${scope}:${version}\n\n`)
+      .join("");
+    raw.write((cacheActive ? ": connected\n\nevent: ready\ndata: 1\n\n" : ": connected\n\nevent: paused\ndata: 1\n\n") + snapshots);
+    sseClients.add(raw);
+    req.raw.on("close", () => {
+      sseClients.delete(raw);
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const res of sseClients) {
+      if (res.writableEnded || res.destroyed) sseClients.delete(res);
+      else res.write(": ping\n\n");
+    }
+  }, SSE_HEARTBEAT_MS);
+  heartbeat.unref();
+
   app.addHook("preHandler", async (req, reply) => {
     if (isInternalL0Warmup(req) || isServedByL0(req)) return;
     const routeConfig = req.routeOptions.config as { bypassOriginCache?: () => boolean | Promise<boolean> } | undefined;
@@ -305,12 +313,12 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
     }
 
     for (let attempt = 0; ; attempt++) {
-      const hit = canCachePath(pathname) && store.getFresh(key, Date.now());
+      const hit = cacheActive && store.getFresh(key, Date.now());
       if (hit && await sendCached(req, reply, hit, actorExit)) return reply;
       const pending = store.inflight.get(key);
       if (!pending) break;
       const entry = await pending.promise;
-      if (entry && canCachePath(pathname) && await sendCached(req, reply, entry, actorExit)) return reply;
+      if (entry && cacheActive && await sendCached(req, reply, entry, actorExit)) return reply;
       if (attempt === 1) {
         // Both coalesced reads failed. This last independent render cannot publish a shared snapshot.
         missStates.set(req.raw, { key, pathname, matchesClientEtag: takeIfNoneMatch(req) });
@@ -347,15 +355,11 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
       const raw = status === 200 && !existingEnc ? payloadToBuffer(payload) : null;
       const lifetime = status === 200 && !hasCookie && !existingEnc ? parseCacheLifetime(cc, xAccel, nowMs) : null;
 
-      const wasInvalidated = () =>
-        (state.pending !== undefined && !store.valid(state.pending))
-        || (state.refreshing !== undefined && !store.current(state.key, state.refreshing));
-      const canPublish = () => !closing && (state.pending ? store.valid(state.pending)
+      const valid = () => !closing && (state.pending ? store.valid(state.pending)
         : !!state.refreshing && store.current(state.key, state.refreshing));
-      const invalidatedNow = wasInvalidated();
-      if (!raw || !lifetime || raw.length > MAX_ENTRY_BYTES || invalidatedNow) {
+      if (!raw || !lifetime || raw.length > MAX_ENTRY_BYTES) {
         settleMiss(state, null);
-        if (invalidatedNow && status === 200 && !hasCookie) {
+        if (lifetime && !valid()) {
           reply.header("Cache-Control", "private, no-store").header("X-Accel-Expires", "0");
           return payload;
         }
@@ -393,18 +397,17 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
         gzip: null,
         sizeBytes: raw.length + 512,
       };
-      const canCache = canCachePath(state.pathname);
       const notModified = etag && state.matchesClientEtag(etag);
-      const enc = canCache && compressible && raw.length >= MIN_COMPRESS_BYTES && !notModified
+      const enc = compressible && raw.length >= MIN_COMPRESS_BYTES && !notModified
         ? selectContentEncoding(req.headers["accept-encoding"]) : null;
       const encoded = enc ? await store.encode(entry, enc, compress) : null;
-      if (canCache && state.refreshing && compressible && raw.length >= MIN_COMPRESS_BYTES) {
+      if (state.refreshing && compressible && raw.length >= MIN_COMPRESS_BYTES) {
         for (const variant of ["br", "gzip"] as const) {
-          if (canPublish() && state.refreshing[variant]) await store.encode(entry, variant, compress);
+          if (valid() && state.refreshing[variant]) await store.encode(entry, variant, compress);
         }
       }
-      const invalidatedInFlight = wasInvalidated();
-      if (canPublish() && canCache && entry.deadlineSec > Math.floor(Date.now() / 1000)) {
+      const invalidatedInFlight = !valid();
+      if (!invalidatedInFlight && cacheActive && entry.deadlineSec > Math.floor(Date.now() / 1000)) {
         store.put(state.key, entry);
         settleMiss(state, entry);
       } else {
@@ -480,32 +483,33 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
             cacheActive = true;
             opts.onActiveChange?.(true, reconnected);
             if (reconnected) {
-              store.invalidate("all", { preserve: isFailOpenReadPath });
+              store.invalidate("all");
               dispatchLocalCacheInvalidation("all");
+              broadcastRaw("data: all\n\n");
             }
+            broadcastRaw("event: ready\ndata: 1\n\n");
           },
           onDisconnect: () => {
             cacheActive = false;
             opts.onActiveChange?.(false, false);
-            store.invalidate("all", { preserve: isFailOpenReadPath });
+            store.invalidate("all");
             dispatchLocalCacheInvalidation("all");
+            broadcastRaw("event: paused\ndata: 1\n\n");
           },
         },
       );
     });
   }
 
+  // preClose runs BEFORE Fastify waits for active HTTP connections in server.close(),
+  // so closing long-lived SSE streams here unblocks graceful deploys and downstream onClose hooks.
   app.addHook("preClose", async () => {
-    closing = true;
-    shutdown.abort();
-    prefreshing.clear();
+    closeSseClients();
   });
 
   app.addHook("onClose", async () => {
-    closing = true;
-    shutdown.abort();
-    prefreshing.clear();
     unbroadcast();
+    closeSseClients();
     if (unlisten) {
       const stop = unlisten;
       unlisten = null;
@@ -515,7 +519,6 @@ export function attachOriginCache(app: FastifyInstance, opts: OriginCacheOptions
 
   return {
     invalidate,
-    setActive,
-    stats: () => ({ entries: store.size, bytes: store.bytes, active: cacheActive }),
+    stats: () => ({ entries: store.size, bytes: store.bytes, sseClients: sseClients.size, active: cacheActive }),
   };
 }

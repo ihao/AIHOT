@@ -12,9 +12,10 @@ import type { Finding } from "@aihot/backend/lib/alerts";
 import { wakeAgent, wakeDigest, flushAgentEvents } from "@aihot/backend/notify/agent";
 import { checkAlerts, collectFindings, holdAlert, sendDigest } from "@aihot/backend/operations/alerts";
 import { checkWorkerHeartbeat } from "@aihot/backend/operations/watch";
+import { ADMIN } from "@aihot/site";
 const T=tag(), KEY=`test-hub-${T}`;
-// Alert and digest wakes link to the public health check.
-const LINK = "/api/health";
+// A site with admin pages links its runs page; one without links the public health check.
+const LINK = ADMIN ? "/admin/runs" : "/api/health";
 const hits: {path:string;auth?:string;body:any}[]=[];
 const told: {auth?:string;body:any}[]=[];
 let status=200, tellStatus:number|null=null, found:Finding[]=[];

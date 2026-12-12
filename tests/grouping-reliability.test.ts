@@ -5,6 +5,7 @@ import { embeddingsStub, gate, pointModels, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
+import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { upsertMaterial } from "@aihot/backend/content/materials";
@@ -65,7 +66,7 @@ const embeddings = await embeddingsStub();
 let factId: number;
 
 let reportSeq = 0;
-const SHARED_CORE = "新模型发布架构性能价格完整说明核心评测基准细节开放接口能力更新方案解析";
+const SHARED_CORE = "新公链/基础设施架构性能价格完整说明核心评测基准细节开放接口能力更新方案解析";
 function grayNoise(n: number): string {
   // 24 unique CJK Extension A characters per report: keeps cosine against the noise-free root and
   // growing centroid strictly inside [0.81, 0.86] (always GRAY_FACT, never AUTO_MERGE or missed).
@@ -87,7 +88,7 @@ async function report(
     sourceId, url: `https://example.org/group-${T}/${suffix}`, title: rawTitle, bodyText: "今日发布新模型和价格。", bodyStatus: "ok", via: "fetch", publishedAt,
   });
   await sql`INSERT INTO analyses (article_id,input_revision,origin,relevance,category,title_zh,summary_zh,score,selected,output)
-    VALUES (${articleId},1,'rule','pass','ai-models',${title},${summary},80,${selected},${sql.json({ scope: composite ? "composite" : "single", fact: { title: "新模型发布", subject: "实验室", action: "发布", object: "模型" } })})`;
+    VALUES (${articleId},1,'rule','pass','infrastructure',${title},${summary},80,${selected},${sql.json({ scope: composite ? "composite" : "single", fact: { title: "新公链/基础设施", subject: "实验室", action: "发布", object: "模型" } })})`;
   await sql`UPDATE articles SET processing_state='analyzed' WHERE id=${articleId}`;
   await publishArticle(articleId);
   return articleId;
@@ -106,17 +107,20 @@ async function post(suffix: string, history = false) {
   return articleId;
 }
 
+const previousAgeHours = config.contentMaxAgeHours;
 before(async () => {
+  // The shared test setup disables the age limit. Exercise recovery with the 9BTC production window.
+  config.contentMaxAgeHours = 48;
   await sql`INSERT INTO sources (id,name,kind,tier,participation_mode,next_fetch_at) VALUES (${sourceId},'Group reliability','rss','T1','editorial','2100-01-01'),
     (${signalSource},'Group reliability signal','rss','T2','hot_signal','2100-01-01')`;
   const id = await report("root", { publishedAt: new Date(Date.now() - 60_000), root: true });
-  const [story] = await sql`INSERT INTO stories (public_id,title) VALUES (${randomUUID()},'新模型发布') RETURNING id`;
-  const [fact] = await sql`INSERT INTO facts (public_id,story_id,title) VALUES (${`f-${T}`},${story!.id},'新模型发布') RETURNING id`;
+  const [story] = await sql`INSERT INTO stories (public_id,title) VALUES (${randomUUID()},'新公链/基础设施') RETURNING id`;
+  const [fact] = await sql`INSERT INTO facts (public_id,story_id,title) VALUES (${`f-${T}`},${story!.id},'新公链/基础设施') RETURNING id`;
   factId = Number(fact!.id);
   await sql`INSERT INTO fact_articles (fact_id,article_id,role) VALUES (${factId},${id},'primary')`;
   await groupArticle(id);
 });
-after(async () => { await provider.close(); await embeddings.close(); await stopBoss(); await closeDb(); });
+after(async () => { config.contentMaxAgeHours = previousAgeHours; await provider.close(); await embeddings.close(); await stopBoss(); await closeDb(); });
 
 test("missing and invalid identity or value answers cannot silently assert unrelated or approved", () => {
   assert.equal(GraySchema.safeParse({}).success, false);
@@ -320,6 +324,8 @@ test("the repair sweep leaves discussion posts that are history", async () => {
 });
 
 test("a lost pending grouping job is repaired once, but a terminal failure waits for recovery", async () => {
+  const expired = await report("expired-before-repair");
+  await sql`UPDATE articles SET backfill=false, published_at=now()-interval '49 hours', created_at=now()-interval '5 minutes' WHERE id=${expired}`;
   const pending = await report("lost");
   const failed = await report("terminal");
   await sql`UPDATE articles SET created_at=now()-interval '5 minutes' WHERE id IN (${pending},${failed})`;
