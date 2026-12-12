@@ -1,7 +1,7 @@
 import "./setup.ts";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -33,7 +33,7 @@ test("the production 47-migration baseline upgrades without losing money history
       VALUES ('upgrade', 'Upgrade source', 'rss', false, false, false, '{"url":"https://example.invalid/feed"}')`;
     const [quote] = await db`INSERT INTO btc_usd_quotes (price_usd, trade_id, quoted_at, fetched_at) VALUES (60000, 123, now(), now()) RETURNING id`;
     await db`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, btc_quote_id, ingested_at)
-      VALUES ('upgrade-article', 'upgrade', 'upgrade-article', 'https://example.invalid/item', 'Saved material', now(), now(), ${quote!.id}, now())`;
+      VALUES ('upgrade-article', 'upgrade', 'upgrade-article', 'https://example.invalid/item', 'Saved material', now() - interval '1 minute', now() - interval '1 minute', ${quote!.id}, now())`;
     const [receipt] = await db`INSERT INTO receipts (logical_key, service, model, purpose, subject, status) VALUES ('upgrade-money', 'dashscope', 'upgrade-fixture', 'score_article', 'article:upgrade-article@1', 'unknown') RETURNING id`;
     await db`INSERT INTO receipt_attempts (receipt_id, attempt, service, model, status, model_cost_reserved_cny, model_cost_cny, model_cost_state)
       VALUES (${receipt!.id}, 1, 'dashscope', 'upgrade-fixture', 'unknown', 0.5, 0.5, 'retained')`;
@@ -58,9 +58,15 @@ test("the production 47-migration baseline upgrades without losing money history
     }
     assert.equal(await runMigrations(db, legacy), 73 - 47);
     assert.equal((await db`SELECT count(*)::int AS n FROM schema_migrations`)[0]!.n, 73);
-    const count = await runMigrations(db, REPO_ROOT);
-    assert.equal(count, 12);
+    const lastRelease = "7a03ab1abcaefe0defb13b992734a4d56f0a35e0";
+    const oldFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", lastRelease, "database/migrations"], { cwd: REPO_ROOT, encoding: "utf8" }).trim().split("\n");
+    for (const file of oldFiles) {
+      if (file.endsWith(".sql")) writeFileSync(path.join(legacy, file), execFileSync("git", ["show", lastRelease + ":" + file], { cwd: REPO_ROOT }));
+    }
+    assert.equal(await runMigrations(db, legacy), 12);
     assert.equal((await db`SELECT count(*)::int AS n FROM schema_migrations`)[0]!.n, 85);
+    assert.equal(await runMigrations(db, REPO_ROOT), 95);
+    assert.equal((await db`SELECT count(*)::int AS n FROM schema_migrations`)[0]!.n, 180);
     assert.equal((await db`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'grouping_decisions_fact_idx'`)[0]!.indisvalid, true);
     assert.equal(await runMigrations(db, REPO_ROOT), 0, "a second upgrade is a no-op");
     assert.deepEqual((await db`SELECT enabled, day_limit_cny, rolling_limit_cny FROM model_cost_policy WHERE id = 1`)[0], { enabled: true, day_limit_cny: 7, rolling_limit_cny: 8 });

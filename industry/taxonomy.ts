@@ -35,7 +35,7 @@ export const TAG_SYNONYMS: Readonly<Record<string, string>> = {
 
 
 /** 项目、网络与机构；BTC、ETH、SOL 是资产，不是这里的别名。 */
-export const ENTITIES: Record<string, { name: string; displayTag: string | null; aliases: string[]; otherNames?: string[]; orgNames?: string[] }> = {
+export const ENTITIES: Record<string, { name: string; displayTag: string | null; aliases: string[]; otherNames?: string[]; orgNames?: string[]; ownerOnly?: true }> = {
   bitcoin: { name: "Bitcoin", displayTag: "Bitcoin", aliases: ["Bitcoin network", "Bitcoin protocol", "Bitcoin Core", "比特币网络", "比特币协议"] },
   ethereum: { name: "Ethereum", displayTag: "Ethereum", aliases: ["Ethereum network", "Ethereum protocol", "以太坊网络", "以太坊协议"] },
   solana: { name: "Solana", displayTag: "Solana", aliases: ["Solana network", "Solana protocol", "索拉纳网络", "索拉纳协议"] },
@@ -72,3 +72,16 @@ export const IDENTITY_CONTEXT_ALIASES: ReadonlyArray<{ entityId: string; pattern
 /** No single launch kind applies to all Web3 events. */
 export const RELEASE: { category: string; tag: string; unit: string } | null = null;
 export const PLAIN_TERMS: readonly string[] = ["web3", "api", "defi", "rwa", "dex", "dao", "btc", "eth", "sol", "tvl", "l1", "l2"];
+
+// Preserve Web3 tag names and only use the explicit, unambiguous identity lexicon for clustering.
+export const TAG_DISPLAY: Readonly<Record<string, string | null>> = {};
+export const GROUPING_PACK = {
+  entities: IDENTITY_LEXICON.flatMap(({ id, patterns }) => patterns.map(pattern => ({ id, pattern }))),
+  productFamilies: [] as string[],
+  familyAliases: {} as Record<string, string>,
+  ambiguousBareFamilies: [] as string[],
+  hostSurfaces: [] as RegExp[],
+  benchmarks: [] as { id: string; pattern: RegExp }[],
+  researchOrgs: [] as string[],
+  rollingUrlPrefixes: [] as string[],
+};

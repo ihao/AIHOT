@@ -5,7 +5,7 @@
 import type { z } from "zod";
 import type { ModelPreset } from "@aihot/contracts/site-config";
 import { PRESETS } from "@aihot/site/models";
-import { config, credential } from "../config.ts";
+import { credential, modelCallsEnabled } from "../config.ts";
 import { sha256 } from "../lib/ids.ts";
 import {
   assertAccepted, failureKind, logicalKeyFor, ModelOutputError, ModelUnavailableError, paidRequest, ProviderRejectedError, receiptState, rejectReceivedResponse,
@@ -112,9 +112,9 @@ export function escapeControlCharsInStrings(json: string): string {
   return out;
 }
 
-function isConnectFailure(error: unknown): boolean {
-  const code = (error as { cause?: { code?: string } })?.cause?.code ?? (error as { code?: string })?.code;
-  return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "CERT_HAS_EXPIRED"].includes(code ?? "");
+export function rejectConnectFailure(error: unknown): never {
+  if (isConnectFailure(error)) throw new ProviderRejectedError(`connect failed: ${String(error)}`, null, true);
+  throw error;
 }
 
 type ChatIdentityOptions = Pick<ChatJsonOptions<z.ZodType>, "model" | "purpose" | "promptVersion" | "system" | "user" | "temperature" | "maxTokens" | "attemptTag"> & { subject?: string };
@@ -142,14 +142,34 @@ function boundedModelExtras(extra: Record<string,unknown>): boolean {
   });
 }
 
-/** Shared pure normalization for both paid calls and exact successful-cache recovery. */
-export function chatJsonRequestIdentity(opts: ChatIdentityOptions) {
-  const spec = MODELS[opts.model];
-  if (!spec) throw new Error(`Unknown model ${opts.model}`);
+export function isConnectFailure(error: unknown): boolean {
+  const cause = (error as Error)?.cause ?? error;
+  if (cause instanceof AggregateError) return cause.errors.length > 0 && cause.errors.every(isConnectFailure);
+  const connection = cause as NodeJS.ErrnoException | undefined;
+  return (connection?.code === "ETIMEDOUT" && connection.syscall === "connect") ||
+    ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "CERT_HAS_EXPIRED"].includes(connection?.code ?? "");
+}
+
+// The receipt and both providers must see the same prompt. Keep the image parts, not a second
+// multi-megabyte JSON string, alive while waiting for a saved receipt or a provider.
+function preparePrompt({ system, user }: Pick<ChatJsonOptions<z.ZodType>, "system" | "user">) {
+  const parts = Array.isArray(user) ? user.map(part => part.type === "image_url"
+    ? { ...part, image_url: { ...part.image_url } } : { ...part }) : null;
+  const text = typeof user === "string" ? user : JSON.stringify(parts ?? user);
+  return { system, content: parts ?? text, systemHash: sha256(system), userHash: sha256(text), userChars: text.length };
+}
+
+function modelSpec(model: string): ModelSpec {
+  const spec = MODELS[model];
+  if (!spec) throw new Error(`Unknown model ${model}`);
+  return spec;
+}
+
+function requestFor(opts: ChatIdentityOptions, spec: ModelSpec, prompt: ReturnType<typeof preparePrompt>) {
   const temperature = opts.temperature ?? 0.2;
   const maxTokens = Math.max(opts.maxTokens ?? 1500, 512) + (spec.reasoningTokens ?? 0);
-  const userText = typeof opts.user === "string" ? opts.user : JSON.stringify(opts.user);
-  const messages = [...(opts.system ? [{role:'system',content:opts.system}] : []),{role:'user',content:typeof opts.user==='string'||Array.isArray(opts.user)?opts.user:userText}];
+  const userText = typeof prompt.content === "string" ? prompt.content : JSON.stringify(prompt.content);
+  const messages = [...(opts.system ? [{role:'system',content:opts.system}] : []),{role:'user',content:prompt.content}];
   // A byte-level token bound deliberately overestimates text. Framing covers protocol tokens.
   const inputTokenBound = Buffer.byteLength(JSON.stringify(messages),'utf8') + 1024 + messages.length*64;
   const extra = spec.extra ?? {};
@@ -168,13 +188,18 @@ export function chatJsonRequestIdentity(opts: ChatIdentityOptions) {
     model: spec.model,
     purpose: opts.purpose,
     subject: opts.subject,
-    identity: { model: spec.model, promptVersion: opts.promptVersion, system: sha256(opts.system), user: sha256(userText), temperature, maxTokens, extra: spec.extra ?? null },
-    requestSummary: { promptVersion: opts.promptVersion, systemHash: sha256(opts.system), userHash: sha256(userText), userChars: userText.length,
+    identity: { model: spec.model, promptVersion: opts.promptVersion, system: prompt.systemHash, user: prompt.userHash, temperature, maxTokens, extra: spec.extra ?? null },
+    requestSummary: { promptVersion: opts.promptVersion, systemHash: prompt.systemHash, userHash: prompt.userHash, userChars: userText.length,
       systemBytes:Buffer.byteLength(opts.system),userBytes:Buffer.byteLength(userText),inputTokenBound,modelBudgetBounded,temperature,maxTokens:actualMaxTokens },
     modelBudget: {inputTokens:inputTokenBound,maxOutputTokens:typeof actualMaxTokens==='number'?actualMaxTokens:0,bounded:modelBudgetBounded},
     attemptTag: opts.attemptTag,
   } satisfies ReceiptRequest;
-  return { spec, temperature, maxTokens, userText, receiptRequest };
+  return { spec, temperature, maxTokens, prompt, request: receiptRequest };
+}
+
+export function chatJsonRequestIdentity(opts: ChatIdentityOptions) {
+  const { request: receiptRequest, temperature, maxTokens } = requestFor(opts, modelSpec(opts.model), preparePrompt(opts));
+  return { receiptRequest, temperature, maxTokens };
 }
 
 /** A call without a backup waits this long for its answer. */
@@ -195,29 +220,31 @@ const FAILOVER_TIMEOUT_MS = 30_000;
  */
 export async function chatJson<S extends z.ZodType>(opts: ChatJsonOptions<S>): Promise<ChatJsonResult<z.infer<S>>> {
   if (!opts.fallbackModel) return chatOnce(opts);
-  const backupOpts = { ...opts, model: opts.fallbackModel };
-  const fallbackFor = logicalKeyFor(chatJsonRequestIdentity(opts).receiptRequest);
-  const saved = await receiptState(chatJsonRequestIdentity(backupOpts).receiptRequest);
+  const prompt = preparePrompt(opts);
+  const primary = requestFor(opts, modelSpec(opts.model), prompt);
+  const backup = requestFor(opts, modelSpec(opts.fallbackModel), prompt);
+  const fallbackFor = logicalKeyFor(primary.request);
+  const saved = await receiptState(backup.request);
   // Finish an existing backup attempt before choosing a provider again, even after recovery/restart.
-  if (saved && saved !== "failed") return chatOnce(backupOpts, true, fallbackFor);
+  if (saved && saved !== "failed") return chatOnce(opts, backup, fallbackFor);
   try {
-    return await chatOnce(opts, true);
+    return await chatOnce(opts, primary);
   } catch (error) {
     const kind = failureKind(error);
     if (kind !== "unknown" && kind !== "outage") throw error;
-    return chatOnce(backupOpts, true, fallbackFor);
+    return chatOnce(opts, backup, fallbackFor);
   }
 }
 
-async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit = false, fallbackFor?: string): Promise<ChatJsonResult<z.infer<S>>> {
-  const spec = MODELS[opts.model];
-  if (!spec) throw new Error(`Unknown model ${opts.model}`);
-  if (!config.modelCallsEnabled) throw new ModelUnavailableError("Model calls are disabled (MODEL_CALLS_ENABLED=false)");
+async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, plan?: ReturnType<typeof requestFor>, fallbackFor?: string): Promise<ChatJsonResult<z.infer<S>>> {
+  const spec = plan?.spec ?? modelSpec(opts.model);
+  const circuit = !!plan;
+  if (!modelCallsEnabled()) throw new ModelUnavailableError("Model calls are disabled (MODEL_CALLS_ENABLED=false)");
   const baseUrl = credential("models", spec.baseUrlEnv);
   const apiKey = credential("models", spec.apiKeyEnv);
-  if (!baseUrl || !apiKey || !spec.model) throw new ModelUnavailableError(`Model ${opts.model} is not configured (${spec.baseUrlEnv}, ${spec.apiKeyEnv}${spec.key === "default" ? ", LLM_MODEL" : ""})`);
+  if (!baseUrl || !apiKey || !spec.model) throw new ModelUnavailableError(`Model ${spec.key} is not configured (${spec.baseUrlEnv}, ${spec.apiKeyEnv}${spec.key === "default" ? ", LLM_MODEL" : ""})`);
 
-  const { receiptRequest, temperature, maxTokens, userText } = chatJsonRequestIdentity(opts);
+  const { request, temperature, maxTokens, prompt } = plan ?? requestFor(opts, spec, preparePrompt(opts));
   const capacityKey = providerCapacityKey(baseUrl, apiKey);
   const timeoutMs = opts.timeoutMs ?? (circuit ? FAILOVER_TIMEOUT_MS : TIMEOUT_MS);
   let permit: CircuitPermit;
@@ -225,9 +252,9 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit =
     model: spec.model,
     messages: [
       // A prompt given as one user message (the title/summary prompts) has no system message.
-      ...(opts.system ? [{ role: "system", content: opts.system }] : []),
+      ...(prompt.system ? [{ role: "system", content: prompt.system }] : []),
       // Multimodal parts go through as parts; plain objects are sent as JSON text.
-      { role: "user", content: typeof opts.user === "string" || Array.isArray(opts.user) ? opts.user : userText },
+      { role: "user", content: prompt.content },
     ],
     temperature,
     max_tokens: maxTokens,
@@ -236,7 +263,7 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit =
   };
 
   const receipt = await paidRequest(
-    { ...receiptRequest, providerCapacityKey: capacityKey, fallbackFor },
+    { ...request, providerCapacityKey: capacityKey, fallbackFor },
     async () => {
       const started = performance.now();
       let res: Response;
@@ -246,7 +273,7 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit =
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(timeoutMs),
+          redirect: "error", signal: AbortSignal.timeout(timeoutMs),
         });
         text = await res.text();
         if (res.status === 429) {
@@ -273,6 +300,10 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit =
       } catch {
         json = { unparsable: text.slice(0, 20000) };
       }
+      const finishReason = (json.choices as Array<{ finish_reason?: string }> | undefined)?.[0]?.finish_reason;
+      if (finishReason === "content_filter" || finishReason === "sensitive") {
+        throw new ProviderRejectedError(`${spec.service} finish_reason=${finishReason}: content_filter`, 200, false, false);
+      }
       const usage = (json.usage as Record<string, unknown> | undefined) ?? null;
       return {
         response: { ...json, _latencyMs: Math.round(performance.now() - started) },
@@ -296,7 +327,7 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, circuit =
       ? `output token limit reached (finish_reason=length): a reasoning model may have spent it reasoning; give it room with ${spec.key === "default" ? "LLM_REASONING_TOKENS" : `reasoningTokens on preset ${spec.key}`}. ${String(error)}`
       : String(error);
     await rejectReceivedResponse(receipt.receiptId, `unusable output: ${detail.slice(0, 500)}`);
-    throw new ModelOutputError(`Model ${opts.model} returned unusable output for ${opts.subject}: ${detail.slice(0, 300)}`, receipt.receiptId);
+    throw new ModelOutputError(`Model ${spec.key} returned unusable output for ${opts.subject}: ${detail.slice(0, 300)}`, receipt.receiptId);
   }
   return { data: parsed, receiptId: receipt.receiptId, reused: receipt.reused, model: spec.key, usage: response.usage ?? null };
 }

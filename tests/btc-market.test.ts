@@ -234,7 +234,7 @@ test("legacy rows keep unknown ingestion metadata and serialized summaries expli
   await isolated(async (db) => {
     const id = `legacy-btc-${tag()}`;
     await db`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at)
-      VALUES (${id}, ${SOURCE}, ${id}, 'https://example.com/legacy-btc', 'Legacy', now(), now())`;
+      VALUES (${id}, ${SOURCE}, ${id}, 'https://example.com/legacy-btc', 'Legacy', now() - interval '1 minute', now() - interval '1 minute')`;
     await quote(db);
     await upsertMaterial({ ...material("https://example.com/legacy-btc"), identityKey: id, title: "Legacy revised" }, db);
     assert.equal((await state(db, id)).ingested_at, null);

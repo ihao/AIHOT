@@ -41,6 +41,31 @@ test("new module migrations are checked even when untracked or named below the c
   rmSync(path.join(root, "modules/example/migrations/0055_unsafe.sql"));
   write("modules/example/migrations/0055_safe.sql", "CREATE INDEX CONCURRENTLY IF NOT EXISTS example_idx ON example (id);");
   assert.deepEqual(checkMigrations(root, "HEAD"), []);
+  rmSync(path.join(root, "modules/example/migrations/0055_safe.sql"));
+  write("modules/example/migrations/0055_blob.sql", "ALTER TABLE example ADD COLUMN IF NOT EXISTS snapshot_text text;");
+  assert.match(checkMigrations(root, "HEAD").join("\n"), /example\.snapshot_text/);
+  rmSync(path.join(root, "modules/example/migrations/0055_blob.sql"));
+});
+
+test("9BTC preserves deployed migration paths as well as contents for both modules and engine", () => {
+  const sql = "CREATE TABLE IF NOT EXISTS retired_mod (id int);";
+  write("modules/retired/migrations/0056_retired_mod.sql", sql);
+  git("add", "modules/retired/migrations/0056_retired_mod.sql");
+  git("commit", "-qm", "add retired module migration");
+
+  // Deployed SQL may not change its owner, even if its contents are identical.
+  rmSync(path.join(root, "modules/retired/migrations/0056_retired_mod.sql"));
+  write("modules/ops/migrations/0056_retired_mod.sql", sql);
+  assert.match(checkMigrations(root, "HEAD").join("\n"), /0056_retired_mod.*immutable/);
+
+  // Any edit during relocation still fails immutability.
+  write("modules/ops/migrations/0056_retired_mod.sql", `${sql}\n`);
+  assert.match(checkMigrations(root, "HEAD").join("\n"), /immutable/);
+
+  // Engine migrations cannot move into modules/.
+  rmSync(path.join(root, "database/migrations/0001_history.sql"));
+  write("modules/ops/migrations/0001_history.sql", "UPDATE old_table SET done = true;");
+  assert.match(checkMigrations(root, "HEAD").join("\n"), /0001_history\.sql: deployed migrations are immutable/);
 });
 
 function deployedFixture(t: TestContext) {

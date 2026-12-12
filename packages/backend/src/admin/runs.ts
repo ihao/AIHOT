@@ -1,9 +1,10 @@
+import { isModelRequest } from "../providers/model-cost.ts";
 // Runs view: task timeline, queue backlog, source lag, error classes, process
 // heartbeats, and the receipts and deliveries whose outcome needs an operator (resolved in
 // operations/recover.ts and notify/deliver.ts).
 import type { AdminRuns, BeforeJson } from "@aihot/contracts/admin";
 import { sql } from "../db.ts";
-import type { Heartbeat } from "../operations/heartbeat.ts";
+import { listHeartbeats } from "../operations/heartbeat.ts";
 import { audit } from "../audit.ts";
 import { failureGroupSql, requeueFailed } from "../jobs/content.ts";
 import { groupingOverview, waitingSelectedNews } from "../operations/grouping.ts";
@@ -29,12 +30,15 @@ export async function runsOverview(): Promise<Runs> {
     grouping,
     [retrying],
   ] = await Promise.all([
-    sql<{ key: string; value: Heartbeat; updated_at: Date }[]>`SELECT key, value, updated_at FROM settings WHERE key LIKE 'heartbeat.%' ORDER BY key`,
+    listHeartbeats(),
     sql<Runs["jobs"]>`
       WITH current_jobs AS (
-        -- Start with live schedules, so each indexed lookup reads one task rather than all history; a task
-        -- scheduled under several keys is still one task.
-        SELECT DISTINCT substring(name FROM 6) AS job FROM pgboss.schedule WHERE name LIKE 'cron.%'
+        -- Start with live schedules (in-process worker registry plus legacy pg-boss rows during blue-green deploy),
+        -- so each indexed lookup reads one task rather than all history.
+        SELECT j.job FROM settings s, jsonb_object_keys(s.value) AS j(job)
+        WHERE s.key = 'worker.schedules'
+        UNION
+        SELECT substring(name FROM 6) AS job FROM pgboss.schedule WHERE name LIKE 'cron.%'
       )
       SELECT current_jobs.job, latest.*, counts.failed_24h, counts.runs_24h
       FROM current_jobs
@@ -60,7 +64,7 @@ export async function runsOverview(): Promise<Runs> {
         AND (health = 'failing' OR next_fetch_at < now() - interval '30 minutes' OR last_ok_at < now() - make_interval(mins => greatest(interval_minutes * 6, 360)))
       ORDER BY health = 'failing' DESC, next_fetch_at, id LIMIT 60`,
     sql<{ status: string; n: number }[]>`SELECT status, count(*)::int AS n FROM receipts WHERE created_at > now() - interval '7 days' GROUP BY 1 ORDER BY 1`,
-    sql<Runs["receipts"]["issues"]>`
+    sql<Omit<Runs["receipts"]["issues"][number], "requiresBillingConfirmation">[]>`
       SELECT id, service, model, purpose, subject, status, attempts, left(error, 240) AS error, created_at, updated_at FROM receipts
       WHERE ${awaitingRelease()} OR (status = 'failed' AND updated_at > now() - interval '3 days') OR (status = 'pending' AND updated_at < now() - interval '15 minutes')
       ORDER BY status = 'unknown' DESC, updated_at DESC, id DESC LIMIT 40`,
@@ -82,7 +86,7 @@ export async function runsOverview(): Promise<Runs> {
   return {
     checkedAt: new Date(now).toISOString(),
     processes: heartbeats.map((h) => ({
-      role: h.key.slice("heartbeat.".length),
+      role: h.role,
       ...h.value,
       at: h.updated_at,
       alive: now - h.updated_at.getTime() < STALE_HEARTBEAT_MS,
@@ -93,7 +97,9 @@ export async function runsOverview(): Promise<Runs> {
     failedJobs,
     grouping: groupingOverview(grouping, now),
     lagging,
-    receipts: { counts: Object.fromEntries(receipts.map((r) => [r.status, r.n])), issues: receiptIssues },
+    receipts: { counts: Object.fromEntries(receipts.map((r) => [r.status, r.n])), issues: receiptIssues.map(r => ({
+      ...r, requiresBillingConfirmation: isModelRequest(r) || r.purpose === "verification_benchmark",
+    })) },
     deliveries,
     errors,
     retrying: { count: retrying?.n ?? 0, next: retrying?.next ?? null },

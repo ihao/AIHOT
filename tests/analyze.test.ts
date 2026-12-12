@@ -1,18 +1,24 @@
-// The judging and writing steps (editorial/analyze.ts): the prefilter decides relevance, two scores
-// against the source's threshold (its tier's, raised by its class) decide 精选, selected and near-selected items are written by the content
-// understanding and the rest by the title/summary translation, a structure step gives the category,
-// subjects and fact. Material with only a feed summary has its page fetched first.
-import { pointModels, Reply, stub, tag } from "./setup.ts";
-import { analysisStep, type AnalysisStep } from "./analysis-steps.ts";
+import { pollFor } from "./poll.ts";
+// The judging and writing steps (editorial/analyze.ts): the prefilter decides relevance, scoring runs
+// two independent calls before publication. Selected items run structure + content understanding and low-score
+// items merge structure + summary when both share a model. Material with only a feed summary has its page fetched first.
+import { gate, pointModels, Reply, stub, tag } from "./setup.ts";
+import { analysisStep, SELECTING_SCORE, type AnalysisStep } from "./analysis-steps.ts";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { analyzeArticle, buildMaterial, loadAnalyzeInput, normalizeStructure, selectionThreshold, StructureSchema, UNDERSTAND_FLOOR } from "@aihot/backend/editorial/analyze";
+import { analyzeArticle, buildMaterial, loadAnalyzeInput, normalizeAnalysis, normalizeStructure, runAnalysis, selectionThreshold, StructureSchema, type AnalyzeInputArticle, UNDERSTAND_FLOOR } from "@aihot/backend/editorial/analyze";
 import { createSource, updateSource } from "@aihot/backend/admin/sources";
-import { queueProcessing } from "@aihot/backend/jobs/content";
-import { QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
-import { compactAnswerFirstSummary, enforceIdentity, MAX_BODY_CHARS, parseTranslateOutput } from "@aihot/backend/editorial/writing";
+import { processArticle, queueProcessing } from "@aihot/backend/jobs/content";
+import { publishArticle } from "@aihot/backend/publication/publish";
+import { isPoolEligible } from "@aihot/backend/publication/rules";
+import { getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
+import { buildShortTweetPrompt, compactAnswerFirstSummary, enforceIdentity, MAX_BODY_HEAD_CHARS, MAX_BODY_TAIL_CHARS, parseTranslateOutput, translateInputOf } from "@aihot/backend/editorial/writing";
+import { ModelOutputError } from "@aihot/backend/providers/receipts";
+import { MODELS } from "@aihot/backend/providers/llm";
+import { invalidateModelCache } from "@aihot/backend/editorial/models";
 import { READER_WORDING } from "@aihot/industry/wording";
 import { SELECTION } from "@aihot/industry/selection";
 import { ITEM_TYPES } from "@aihot/industry/taxonomy";
@@ -24,10 +30,10 @@ const CLASSED_SOURCE = `test-analyze-classed-${T}`;
 
 interface Req { step: AnalysisStep; marker: string; user: string; temperature: number; maxTokens: number }
 const requests: Req[] = [];
-const MARKERS = ["CLEAR", "RESCUE", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS"];
-// The scores sit a few points around the pack's T1 threshold and understand floor, so each case means
-// the same after a site recalibrates them: selected when the two add up to 2 × T1, written like a
-// selected item when they add up to more than 2 × FLOOR, translated otherwise.
+const MARKERS = ["OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL"];
+// The scores sit around the pack's T1 threshold and critical band, so each case means the same
+// after a site recalibrates them: in-band scores take two votes, out-of-band scores early-stop after one,
+// selected items run content understanding and unselected items run merged structure+summary.
 const T1 = selectionThreshold({ tier: "T1" })!;
 const T2 = selectionThreshold({ tier: "T2" })!;
 const FLOOR = UNDERSTAND_FLOOR;
@@ -36,24 +42,52 @@ const FLOOR = UNDERSTAND_FLOOR;
 SELECTION.classes["test-ecosystem"] = { label: "Test ecosystem", threshold: 70 };
 const [CLASS, CLASS_FLOOR] = Object.entries(SELECTION.classes).map(([key, c]) => [key, c.threshold] as const).find(([, t]) => t > T1 && t < T2) ?? [undefined, NaN];
 const scoreAnswers: Record<string, number[]> = {
-  CLEAR: [T1 + 3, T1 - 1], RESCUE: [FLOOR + 1, FLOOR], LOW: [FLOOR, FLOOR - 1], THIN: [T1, T1], SENSITIVE: [T1, T1], 推文: [FLOOR, FLOOR],
-  BARE: [FLOOR - 2, FLOOR - 4], VAGUE: [T1, T1 + 2], WORDY: [T1, T1], REFUSAL: [T1, T1], RENUMBER: [T1, T1], UNMENDED: [T1, T1],
+  CLEAR: [T1 + 3, T1 - 1],
+  EARLY_HIGH: [Math.min(100, T1 + 12 + 5), 77],
+  EARLY_LOW: [Math.max(0, T1 - 12 - 5), 43],
+  NEAR_UNSEL: [T1 - 1, T1 - 2],
+  LOW: [FLOOR, FLOOR - 1],
+  THIN: [T1, T1],
+  SENSITIVE: [T1, T1],
+  推文: [FLOOR, FLOOR],
+  BARE: [FLOOR - 2, FLOOR - 4],
+  VAGUE: [T1, T1 + 2],
+  WORDY: [T1, T1],
+  REFUSAL: [T1, T1],
+  RENUMBER: [T1, T1],
+  UNMENDED: [T1, T1],
   ECOSYS: [CLASS_FLOOR, CLASS_FLOOR - 1],
+  CLASS_RAISE_BAND: [Math.min(100, T1 + 12 + 3), CLASS_FLOOR - 2],
+  BAD_MERGED_KEY: [Math.max(0, T1 - 12 - 5), 42],
+  BAD_MERGED_EMPTY: [Math.max(0, T1 - 12 - 5), 42],
+  SPLIT_MODEL: [Math.max(0, T1 - 12 - 6), 42],
+  OUTAGE_SHORT: [Math.max(0, T1 - 12 - 7), 42],
+  OUTAGE_ARTICLE: [Math.max(0, T1 - 12 - 7), 42],
+  OUTAGE_TITLEONLY: [Math.max(0, T1 - 12 - 7), 42],
 };
 
 const WORDY = ["WORDY", "REFUSAL", "RENUMBER", "UNMENDED"];
 
+let prefilterHold: { entered: ReturnType<typeof gate<void>>; release: ReturnType<typeof gate<void>> } | null = null;
+
 // One stub stands in for DashScope (prefilter, structure), Zhipu (score, understand) and DeepSeek (summarize).
-const provider = await stub((_hit, req) => {
+const provider = await stub(async (_hit, req) => {
   const body = JSON.parse(req.body) as { messages: Array<{ role: string; content: unknown }>; temperature: number; max_tokens: number };
   const last = body.messages[body.messages.length - 1]!.content;
   const user = typeof last === "string" ? last : JSON.stringify(last);
   const step = analysisStep(req.body);
   const marker = MARKERS.find((m) => user.includes(m)) ?? "";
   requests.push({ step, marker, user, temperature: body.temperature, maxTokens: body.max_tokens });
+  // An outage of the writing model (the outage test's own primary); its backup at another provider answers.
+  if (marker.startsWith("OUTAGE") && (body as { model?: string }).model === "test-outage-primary") return new Reply(503, { error: "temporary outage" });
   const answer = (content: unknown) => ({ id: `stub-${requests.length}`, model: "stub", choices: [{ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
+  if (step === "prefilter" && prefilterHold) {
+    const waiting = prefilterHold;
+    waiting.entered.open();
+    await waiting.release.promise;
+  }
   if (step === "prefilter") return answer({ label: marker === "OFFTOPIC" || marker === "BARE" ? "BLOCK" : marker === "VAGUE" ? "UNKNOWN" : "PASS", reason: "测试" });
-  if (step === "score") return answer({ attentionScore: scoreAnswers[marker]!.shift() });
+  if (step === "score") return answer({ attentionScore: scoreAnswers[marker]?.shift() ?? SELECTING_SCORE });
   // Copy with a word a site keeps from readers (added to the pack's list below), and its mended form: whole (WORDY),
   // refused by the provider, with a number changed, or with as many such words as before.
   if (step === "understand" && WORDY.includes(marker)) return answer({ itemType: ITEM_TYPES[0], authorRole: "principal", tags: [], editorialJudgment: `理由里有禁用词 ${marker}`, titleZh: `标题里有禁用词 ${marker}`, summaryZh: `${marker} 的摘要。第二句补充 3 个数字。` });
@@ -67,7 +101,35 @@ const provider = await stub((_hit, req) => {
     if (marker === "SENSITIVE") return new Reply(400, { contentFilter: [{ level: 1, role: "user" }], error: { code: "1301", message: "系统检测到输入或生成内容可能包含不安全或敏感内容" } });
     return answer({ itemType: "protocol_upgrade", authorRole: "principal", tags: ["公链/基础设施", "DeFi", "治理", "不存在的标签"], editorialJudgment: `理由 ${marker}`, titleZh: `理解标题 ${marker}`, summaryZh: `理解摘要 ${marker}。第二句补充一个关键数字。` });
   }
-  if (step === "structure") return answer({ category: "infrastructure", tags: ["公链/基础设施", "协议升级"], subjects: ["uniswap", "unknown-co"], scope: "single", fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null, evidence: "Uniswap released a protocol upgrade", conditions: [] } });
+  if (step === "structure") {
+    if (marker === "BAD_STRUCT") return answer("invalid output");
+    return answer({ category: "infrastructure", tags: ["公链/基础设施", "协议升级"], subjects: ["uniswap", "unknown-co"], scope: "single", fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null, evidence: "Uniswap released a protocol upgrade", conditions: [] } });
+  }
+  if (step === "structure_summarize") {
+    if (marker === "BAD_MERGED_KEY") {
+      return answer({
+        category: "infrastructure", tags: ["公链/基础设施"], subjects: [], scope: "single", fact: null,
+        title_zh: "漂移键名标题", summary_zh: "漂移键名摘要。",
+      });
+    }
+    // What the backup wrote for a short post on the merged prompt (2026-12-10 replay): the post left in English.
+    if (marker === "OUTAGE_SHORT") {
+      return answer({ category: "defi", tags: ["DeFi/产品"], subjects: [], scope: "single", fact: null, titleZh: "邀请观看直播", summaryZh: "the debate continues! come hang with us OUTAGE_SHORT" });
+    }
+    if (marker === "BAD_MERGED_EMPTY") {
+      return answer({
+        category: "infrastructure", tags: ["公链/基础设施"], subjects: [], scope: "single", fact: null,
+        titleZh: "   ", summaryZh: null,
+      });
+    }
+    return answer({
+      category: "infrastructure", tags: ["公链/基础设施", "协议升级"], subjects: ["uniswap", "unknown-co"], scope: "single",
+      fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null, evidence: "Uniswap released a protocol upgrade", conditions: [] },
+      titleZh: `合并摘要标题 ${marker}`,
+      summaryZh: `合并摘要 ${marker}。第二句补充影响。`,
+    });
+  }
+  if (marker === "OUTAGE_TITLEONLY") return answer(`title_zh: 只有标题 ${marker}`);
   return answer(`title_zh: 翻译标题 ${marker}\nsummary_zh: 翻译摘要 ${marker}。第二句补充影响。`);
 });
 pointModels(provider.url);
@@ -79,6 +141,9 @@ before(async () => {
     (${CLASSED_SOURCE}, 'Test official source that gets a class', 'rss', 'T1', 'editorial', '2100-01-01')`;
 });
 after(async () => {
+  active?.scoreAnswer.open(); active?.structureAnswer.open(); active?.writingAnswer?.open();
+  for (const child of children) child.kill("SIGTERM");
+  await shutdownProvider.close();
   await provider.close();
   await stopBoss();
   await closeDb();
@@ -149,21 +214,28 @@ test("the first copy stands when the provider refuses the mend, the mend changes
   }
 });
 
-test("structure retains grounded conditions, rejects invented or unseen quotes, and does not infer missing scope", async () => {
+test("structure retains head and tail grounded conditions, rejects omitted middle or invented quotes, and does not infer missing scope", async () => {
   const input = (await loadAnalyzeInput(await article("CONDITIONS", {
-    bodyText: "Preview is free for Pro users until October 10.\n" + "x".repeat(11000) + "\nOnly available in the US. " + "x".repeat(MAX_BODY_CHARS) + "This late detail was not sent.",
+    bodyText: "Preview is free for Pro users until October 10.\n"
+      + "x".repeat(MAX_BODY_HEAD_CHARS + 500)
+      + "\nThis middle detail was omitted.\n"
+      + "x".repeat(MAX_BODY_TAIL_CHARS + 500)
+      + "\nOnly available in the US.",
   })))!;
   input.translationZh = "仅中文译文中出现的限制";
   const frame = { title: "预览上线", evidence: "Preview is free for Pro users until October 10.", conditions: [
     { text: "仅Pro用户，免费至10月10日", quote: "Preview is free for Pro users until October 10." },
     { text: "仅限美国", quote: "Only available in the US." },
     { text: "无限免费", quote: "Unlimited free access for everyone." },
-    { text: "不在模型输入里的句子", quote: "This late detail was not sent." },
+    { text: "被省略的中段句子", quote: "This middle detail was omitted." },
   ] };
   const base = { category: "infrastructure", tags: [], subjects: [], fact: frame };
   const out = normalizeStructure(StructureSchema.parse(base), input);
-  assert.ok(buildMaterial(input).includes("Only available in the US."), "a condition after the old 7000-character cutoff reaches the model");
-  assert.ok(buildMaterial(input).includes("后文未提供"));
+  const material = buildMaterial(input);
+  assert.ok(material.includes("Preview is free for Pro users until October 10."), "opening head condition reaches the model");
+  assert.ok(material.includes("Only available in the US."), "closing tail condition past 12K still reaches the model via head+tail truncation");
+  assert.ok(material.includes("此处省略中段"), "middle omission is stated explicitly");
+  assert.ok(!material.includes("This middle detail was omitted."), "omitted middle text is not sent");
   assert.equal(out.scope, "unknown", "an older result with a fact is not proof of single scope");
   assert.deepEqual(out.fact?.conditions, frame.conditions.slice(0, 2));
   assert.equal(out.fact?.evidence, frame.evidence);
@@ -183,14 +255,86 @@ test("structure retains grounded conditions, rejects invented or unseen quotes, 
   assert.equal(titleOnly.fact, null);
 });
 
-test("a near-selected item is written like a selected one; below the floor it is translated", async () => {
-  const near = await analyzeArticle(await article("RESCUE"));
-  assert.deepEqual([near!.output!.selected, near!.output!.reasonZh], [false, "理由 RESCUE"], `${FLOOR + 1} + ${FLOOR} > 2 × ${FLOOR}`);
-  const lowId = await article("LOW");
-  const low = await analyzeArticle(lowId);
-  assert.deepEqual([low!.output!.selected, low!.output!.titleZh, low!.output!.reasonZh], [false, "翻译标题 LOW", null]);
-  assert.deepEqual(calls("LOW").sort(), ["prefilter", "score", "score", "structure", "summarize"]);
-  assert.deepEqual((await row(lowId)).tags, ["公链/基础设施", "协议升级", "Uniswap"], "structure tags");
+test("9BTC uses full understanding above 50 and both scores before merging structure with a low-scoring summary", async () => {
+  const near = await analyzeArticle(await article("NEAR_UNSEL"));
+  assert.deepEqual([near!.output!.selected, near!.output!.reasonZh], [false, "理由 NEAR_UNSEL"]);
+  assert.deepEqual(calls("NEAR_UNSEL").sort(), ["prefilter", "score", "score", "structure", "understand"]);
+  const earlyLowId = await article("EARLY_LOW");
+  const earlyLow = await analyzeArticle(earlyLowId);
+  assert.deepEqual([earlyLow!.output!.selected, earlyLow!.output!.score, earlyLow!.output!.reasonZh], [false, 43, null]);
+  assert.deepEqual(calls("EARLY_LOW").sort(), ["prefilter", "score", "score", "structure_summarize"]);
+  assert.equal((await row(earlyLowId)).receipt_ids.length, 4);
+  const earlyHighId = await article("EARLY_HIGH");
+  const earlyHigh = await analyzeArticle(earlyHighId);
+  assert.deepEqual([earlyHigh!.output!.selected, earlyHigh!.output!.score, earlyHigh!.output!.reasonZh], [true, 77, "理由 EARLY_HIGH"]);
+  assert.deepEqual(calls("EARLY_HIGH").sort(), ["prefilter", "score", "score", "structure", "understand"]);
+  assert.equal((await row(earlyHighId)).receipt_ids.length, 5);
+
+  // Missing/blank titleZh/summaryZh or drifted snake_case keys must fail with ModelOutputError and reject the receipt, never commit silent unknown.
+  for (const badMarker of ["BAD_MERGED_KEY", "BAD_MERGED_EMPTY"]) {
+    const badId = await article(badMarker);
+    await assert.rejects(analyzeArticle(badId), ModelOutputError, `${badMarker}: invalid merged copy triggers ModelOutputError`);
+    assert.equal((await sql`SELECT 1 FROM analyses WHERE article_id = ${badId}`).length, 0, `${badMarker}: no silent unknown analysis committed`);
+    const [badReceipt] = await sql<{ status: string }[]>`SELECT status FROM receipts WHERE purpose = 'structure_summarize_article' AND subject = ${`article:${badId}@1`}`;
+    assert.equal(badReceipt?.status, "failed", `${badMarker}: unusable merged response is rejected for retry`);
+  }
+
+  // Explicit split-model override falls back cleanly to separate structure + summarize calls.
+  const prevStructModel = process.env.STRUCTURE_MODEL;
+  process.env.STRUCTURE_MODEL = "qwen3.8-flash";
+  try {
+    const splitId = await article("SPLIT_MODEL");
+    const split = await analyzeArticle(splitId);
+    assert.deepEqual([split!.output!.selected, split!.output!.titleZh, split!.output!.reasonZh], [false, "翻译标题 SPLIT_MODEL", null]);
+    assert.deepEqual(calls("SPLIT_MODEL").sort(), ["prefilter", "score", "score", "structure", "summarize"]);
+  } finally {
+    if (prevStructModel === undefined) delete process.env.STRUCTURE_MODEL;
+    else process.env.STRUCTURE_MODEL = prevStructModel;
+  }
+});
+
+test("in a DeepSeek outage the backup's merged answer keeps its structure; a short post's copy comes from the short-post prompt", async () => {
+  // The site's own pair (deepseek-flash, backed by glm-5.3-flash-backup) stands in as models of this test only: a site may set other ones.
+  const envs = { STRUCTURE_MODEL: process.env.STRUCTURE_MODEL, SUMMARIZE_MODEL: process.env.SUMMARIZE_MODEL };
+  MODELS["test-outage-primary"] = { ...MODELS["deepseek-flash"]!, key: "test-outage-primary", model: "test-outage-primary", service: "deepseek" };
+  MODELS["test-outage-backup"] = { ...MODELS["glm-5.3-flash"]!, key: "test-outage-backup", model: "test-outage-backup", service: "zhipu", fallbackFor: { summarize: "test-outage-primary" } };
+  process.env.STRUCTURE_MODEL = process.env.SUMMARIZE_MODEL = "test-outage-primary";
+  invalidateModelCache();
+  try {
+    const articleId = await article("OUTAGE_ARTICLE");
+    const merged = await analyzeArticle(articleId);
+    assert.deepEqual([merged!.output!.selected, merged!.output!.titleZh], [false, "合并摘要标题 OUTAGE_ARTICLE"]);
+    assert.deepEqual(calls("OUTAGE_ARTICLE").sort(), ["prefilter", "score", "score", "structure_summarize", "structure_summarize"], "an article costs no extra call");
+
+    const text = `the debate continues! come hang with us OUTAGE_SHORT #t${T}`;
+    const { articleId: postId } = await upsertMaterial({
+      sourceId: X_SOURCE, url: "https://x.com/test/status/19000000000031", title: text, via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+      xPost: { tweetId: "19000000000031", authorName: "test", handle: "test", text },
+    });
+    const post = await analyzeArticle(postId);
+    assert.deepEqual([post!.output!.selected, post!.output!.titleZh, post!.output!.summaryZh], [false, "翻译标题 OUTAGE_SHORT", "翻译摘要 OUTAGE_SHORT。第二句补充影响。"]);
+    assert.deepEqual(calls("OUTAGE_SHORT").sort(), ["prefilter", "score", "score", "structure_summarize", "structure_summarize", "summarize"], "the rewrite goes to the backup, not the failing primary again");
+    const r = await row(postId);
+    assert.deepEqual([r.category, r.receipt_ids.length], ["defi", 5], "the backup's structure stays, with the short-post copy's receipt beside it");
+    const summarize = requests.find((q) => q.marker === "OUTAGE_SHORT" && q.step === "summarize")!;
+    assert.equal(summarize.user, buildShortTweetPrompt(translateInputOf((await loadAnalyzeInput(postId))!)), "the short-post prompt, not the article one");
+
+    // A rewrite without a summary keeps the backup's complete merged copy instead of leaving the post without one.
+    const titleOnly = `the debate goes on OUTAGE_TITLEONLY #t${T}`;
+    const { articleId: titleOnlyId } = await upsertMaterial({
+      sourceId: X_SOURCE, url: "https://x.com/test/status/19000000000032", title: titleOnly, via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+      xPost: { tweetId: "19000000000032", authorName: "test", handle: "test", text: titleOnly },
+    });
+    const kept = await analyzeArticle(titleOnlyId);
+    assert.deepEqual([kept!.output!.relevance, kept!.output!.titleZh, kept!.output!.summaryZh], ["pass", "合并摘要标题 OUTAGE_TITLEONLY", "合并摘要 OUTAGE_TITLEONLY。第二句补充影响。"]);
+    assert.equal((await row(titleOnlyId)).receipt_ids.length, 5, "the rewrite's receipt is still recorded");
+  } finally {
+    for (const [key, value] of Object.entries(envs)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    delete MODELS["test-outage-primary"];
+    delete MODELS["test-outage-backup"];
+    invalidateModelCache();
+    await sql`DELETE FROM settings WHERE key LIKE 'model.circuit.%'`;
+  }
 });
 
 test("the prefilter's BLOCK and UNKNOWN stop later steps even with material", async () => {
@@ -229,9 +373,10 @@ test("a feed summary alone: the article page is fetched first, then the whole ar
 test("a short post in Chinese is its own copy; a content-filter refusal is translated instead", async () => {
   // The tag rides as a hashtag, which the language check strips.
   const text = `推文：今天把智能体接进了工作流，效果不错。#t${T}`;
+  const postIdForFixture = "19000000000008";
   const { articleId } = await upsertMaterial({
-    sourceId: X_SOURCE, url: `https://x.com/test/status/1${Date.now()}`, title: text, via: "fetch", publishedAt: new Date(),
-    xPost: { tweetId: `1${Date.now()}`, authorName: "测试", handle: "test", text },
+    sourceId: X_SOURCE, url: `https://x.com/test/status/${postIdForFixture}`, title: text, via: "fetch", publishedAt: new Date(Date.now() - 60_000),
+    xPost: { tweetId: postIdForFixture, authorName: "测试", handle: "test", text },
   });
   const post = await analyzeArticle(articleId);
   assert.deepEqual([post!.output!.titleZh, post!.output!.summaryZh], [text, text]);
@@ -269,7 +414,7 @@ test("a source class raises its tier's threshold to the class floor and never lo
   assert.equal(selectionThreshold({ tier: "EXCLUDE_MP", selectionClass: CLASS }), null, "a tier without a threshold stays out of 精选");
 });
 
-test("after the admin gives a source a class, analysing again holds the paid scores against the class floor", async () => {
+test("after the admin gives a source a class, analysing again reuses paid scores on both sides of the new threshold", async () => {
   // Scores that select from an ordinary official source and stay under the class floor.
   const id = await article("ECOSYS", { sourceId: CLASSED_SOURCE });
   const first = await analyzeArticle(id);
@@ -277,12 +422,28 @@ test("after the admin gives a source a class, analysing again holds the paid sco
   const version = async () => (await sql<{ updated_at: Date }[]>`SELECT updated_at FROM sources WHERE id = ${CLASSED_SOURCE}`)[0]!.updated_at.toISOString();
   await assert.rejects(updateSource(CLASSED_SOURCE, { patch: { selection_class: "not-a-class" }, version: await version() }, "test"), "only the pack's classes");
   await updateSource(CLASSED_SOURCE, { patch: { selection_class: CLASS }, version: await version(), reason: "test" }, "test");
-  const hits = provider.hits();
+  const scoreCallsBefore = calls("ECOSYS").filter((s) => s === "score" || s === "prefilter").length;
   const again = await analyzeArticle(id);
-  assert.equal(provider.hits(), hits, "the same paid answers: the class is not part of any model input");
-  assert.deepEqual([again!.output!.selected, again!.output!.score, (await row(id)).output.threshold], [false, CLASS_FLOOR - 1, CLASS_FLOOR]);
-  const created = await createSource({ id: `test-classed-new-${T}`, name: "Created with a class", kind: "rss", config: { feedUrl: `https://example.com/feed-${T}.xml` }, tier: "T1", selection_class: CLASS }, "test");
+  assert.equal(calls("ECOSYS").filter((s) => s === "score" || s === "prefilter").length, scoreCallsBefore, "prefilter and both score receipts are reused: the class is not part of any model input");
+  assert.deepEqual([again!.output!.selected, again!.output!.score, (await row(id)).output.threshold, again!.output!.reasonZh], [false, CLASS_FLOOR - 1, CLASS_FLOOR, "理由 ECOSYS"]);
+
+  // The source class changes the threshold without buying any more votes.
+  const raiseSource = `test-analyze-classed-raise-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES (${raiseSource}, 'Class raise early-stop test', 'rss', 'T1', 'editorial', '2100-01-01')`;
+  const raiseId = await article("CLASS_RAISE_BAND", { sourceId: raiseSource });
+  const r1 = await analyzeArticle(raiseId);
+  assert.equal(r1!.output!.selected, true);
+  assert.equal(calls("CLASS_RAISE_BAND").filter((s) => s === "score").length, 2, "both votes before the threshold change");
+  const rVer = async () => (await sql<{ updated_at: Date }[]>`SELECT updated_at FROM sources WHERE id = ${raiseSource}`)[0]!.updated_at.toISOString();
+  await updateSource(raiseSource, { patch: { selection_class: CLASS }, version: await rVer(), reason: "test" }, "test");
+  const r2 = await analyzeArticle(raiseId);
+  assert.equal(calls("CLASS_RAISE_BAND").filter((s) => s === "score").length, 2, "both votes reused under the higher class threshold");
+  assert.equal(r2!.output!.selected, true);
+
+  const created = await createSource({ id: `test-classed-new-${T}`, name: "Created with a class", kind: "rss", config: { feedUrl: `https://example.com/feed-${T}.xml` }, tier: "T1", selection_class: CLASS, owner_entity_id: "ethereum" }, "test");
   assert.equal(created.created && created.source.selection_class, CLASS, "a new source can start with a class");
+  assert.equal(created.created && created.source.owner_entity_id, "ethereum", "a new source can start with its owner entity");
+  await assert.rejects(updateSource(CLASSED_SOURCE, { patch: { owner_entity_id: "   " }, version: await version() }, "test"), "blank owner entity is rejected");
 });
 
 test("analysing the same revision again reuses every paid answer", async () => {
@@ -294,4 +455,276 @@ test("analysing the same revision again reuses every paid answer", async () => {
   const again = await analyzeArticle(id);
   assert.equal(provider.hits(), hits, "no new requests");
   assert.deepEqual([again!.reused, again!.receiptIds], [true, first!.receiptIds]);
+});
+
+// Exercise the real queue callback and process shutdown: already sent model answers must settle
+// before the DB closes, and the next process must recover using those receipts.
+
+const SHUTDOWN_SOURCE = `test-analyze-stop-${T}`;
+let active: {
+  calls: AnalysisStep[];
+  scoreAsked: ReturnType<typeof gate<void>>;
+  structureAsked: ReturnType<typeof gate<void>>;
+  scoreAnswer: ReturnType<typeof gate<void>>;
+  structureAnswer: ReturnType<typeof gate<void>>;
+  writingAsked?: ReturnType<typeof gate<void>>;
+  writingAnswer?: ReturnType<typeof gate<void>>;
+  failScore: boolean;
+};
+const shutdownProvider = await stub(async (_hit, request) => {
+  const step = analysisStep(request.body);
+  active.calls.push(step);
+  const count = active.calls.filter(s => s === step).length;
+  if (step === "score" && count === 1) {
+    active.scoreAsked.open(); await active.scoreAnswer.promise;
+    if (active.failScore) return new Reply(503, { error: "temporary score outage" });
+  }
+  if (step === "structure" && count === 1) { active.structureAsked.open(); await active.structureAnswer.promise; }
+  if (step === "understand" && active.writingAnswer) { active.writingAsked!.open(); await active.writingAnswer.promise; }
+  const content = step === "prefilter" ? { label: "PASS", reason: "AI model release" }
+    : step === "score" ? { attentionScore: SELECTING_SCORE }
+      : step === "structure" ? { category: "infrastructure", tags: ["公链/基础设施"], subjects: [], fact: { title: "新公链/基础设施" } }
+        : { itemType: "protocol_upgrade", authorRole: "principal", tags: ["公链/基础设施"], editorialJudgment: "模型有明确的能力提升", titleZh: `新公链/基础设施 ${T}`, summaryZh: "公链/基础设施并提供了评测和价格。" };
+  return { id: `stub-${active.calls.length}`, choices: [{ message: { content: JSON.stringify(content) } }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
+});
+const children = new Set<ReturnType<typeof spawn>>();
+
+function worker(queue: string) {
+  const script = `
+    import { getBoss, stopBoss, QUEUES } from '@aihot/backend/jobs/queue';
+    import { shutdownSignal } from '@aihot/backend/lib/shutdown';
+    import { registerContentJobs } from '@aihot/backend/jobs/content';
+    import { closeDb } from '@aihot/backend/db';
+    QUEUES.analyze = process.env.TEST_ANALYZE_QUEUE;
+    let stopping = false;
+    process.on('SIGTERM', async () => {
+      if (stopping) return;
+      stopping = true;
+      shutdownSignal.abort();
+      process.send({ stopping: true });
+      await stopBoss();
+      await closeDb();
+      process.disconnect();
+    });
+    await registerContentJobs(await getBoss());
+    process.send({ ready: true });
+  `;
+  const env = { ...process.env, TEST_ANALYZE_QUEUE: queue, MODEL_CALLS_ENABLED: "true", AIHOT_CREDENTIALS_DIR: "/nonexistent-test-credentials" };
+  pointModels(shutdownProvider.url, undefined, env);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { cwd: process.cwd(), env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  children.add(child);
+  const ready = gate();
+  const stopping = gate();
+  let stderr = "";
+  child.stderr!.on("data", chunk => { stderr += chunk.toString(); });
+  child.on("message", (message: any) => { if (message.ready) ready.open(); if (message.stopping) stopping.open(); });
+  const done = new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", code => { children.delete(child); code === 0 ? resolve() : reject(new Error(`analysis worker exited ${code}: ${stderr}`)); });
+  });
+  return { child, ready: ready.promise, stopping: stopping.promise, done };
+}
+
+
+before(async () => {
+  await sql`INSERT INTO sources (id,name,kind,tier,participation_mode,next_fetch_at)
+    VALUES (${SHUTDOWN_SOURCE},'Analysis shutdown','rss','T1','editorial','2100-01-01')`;
+});
+
+test("SIGTERM during the final paid writing call still commits the complete analysis and publication", async () => {
+  active = { calls: [], scoreAsked: gate(), structureAsked: gate(), scoreAnswer: gate(), structureAnswer: gate(), writingAsked: gate(), writingAnswer: gate(), failScore: false };
+  active.scoreAnswer.open(); active.structureAnswer.open();
+  const queue = `test.analyze-stop-${T}-final`;
+  const boss = await getBoss();
+  await boss.createQueue(queue, { policy: "short", retryLimit: 4, retryDelay: 1, expireInSeconds: 120 });
+  const { articleId } = await upsertMaterial({ sourceId: SHUTDOWN_SOURCE, url: `https://example.org/analyze-stop-${T}/final`, title: `Final model release ${T}`,
+    bodyText: `A lab released a new AI model with benchmarks and prices. ${T} ` + "The release explains model capabilities and evaluation results. ".repeat(10),
+    bodyStatus: "ok", language: "en", via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
+  const jobId = await boss.send(queue, { articleId }, { singletonKey: articleId });
+  const running = worker(queue);
+  await Promise.race([Promise.all([running.ready, active.writingAsked!.promise]), running.done.then(() => assert.fail("worker exited before writing"))]);
+  running.child.kill("SIGTERM"); await running.stopping;
+  active.writingAnswer!.open(); await running.done;
+  assert.deepEqual(active.calls.slice().sort(), ["prefilter", "score", "score", "structure", "understand"]);
+  assert.equal((await sql`SELECT state FROM pgboss.job WHERE id=${jobId}`)[0]!.state, "completed");
+  assert.equal((await sql`SELECT processing_state FROM articles WHERE id=${articleId}`)[0]!.processing_state, "analyzed");
+  const [analysis] = await sql`SELECT selected,score,receipt_ids FROM analyses WHERE article_id=${articleId}`;
+  assert.equal(analysis!.selected, true); assert.equal(analysis!.score, SELECTING_SCORE); assert.equal(analysis!.receipt_ids.length, 5);
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0, "brand-new editorial report defers initial publication to grouping (single publish)");
+  assert.equal((await sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.group} AND data->>'articleId'=${articleId}`).length, 1, "grouping job is queued immediately after analysis");
+  await publishArticle(articleId);
+  assert.deepEqual({ ...(await sql`SELECT selected, selection_candidate FROM publications WHERE article_id=${articleId}`)[0] },
+    { selected: false, selection_candidate: true }, "saved analysis nominates a candidate while news identity is pending");
+  assert.equal((await sql`SELECT 1 FROM receipts WHERE subject=${`article:${articleId}@1`} AND status='completed'`).length, 5);
+});
+
+for (const failScore of [false, true]) test(`SIGTERM during ${failScore ? "failed" : "successful"} first score saves settled receipts and leaves a retryable job`, async () => {
+  active = { calls: [], scoreAsked: gate(), structureAsked: gate(), scoreAnswer: gate(), structureAnswer: gate(), failScore };
+  active.structureAnswer.open();
+  const queue = `test.analyze-stop-${T}-${failScore}`;
+  const boss = await getBoss();
+  // Isolate this real pg-boss worker from articles queued by the other invariant tests. No retry delay:
+  // the restarted worker's first poll takes the retry instead of waiting out a polling interval.
+  await boss.createQueue(queue, { policy: "short", retryLimit: 4, retryDelay: 0, expireInSeconds: 120 });
+  const { articleId } = await upsertMaterial({ sourceId: SHUTDOWN_SOURCE, url: `https://example.org/analyze-stop-${T}/${failScore}`, title: `A new model released ${T} ${failScore}`,
+    bodyText: `A lab released a new AI model with benchmarks and prices. ${T} ${failScore} ` + "The release explains model capabilities and evaluation results. ".repeat(10),
+    bodyStatus: "ok", language: "en", via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
+  await sql`UPDATE articles SET processing_attempts=2,processing_error='prior temporary failure',processing_queued_at=now() WHERE id=${articleId}`;
+  const jobId = await boss.send(queue, { articleId }, { singletonKey: articleId });
+  const first = worker(queue);
+  await Promise.race([Promise.all([first.ready, active.scoreAsked.promise]), first.done.then(() => assert.fail("worker exited before score request"))]);
+  first.child.kill("SIGTERM"); await first.stopping;
+  active.scoreAnswer.open(); await first.done;
+  assert.deepEqual(active.calls.filter(s => s !== "prefilter"), ["score"], "no second score, structure or writing starts during shutdown");
+  const [article] = await sql`SELECT processing_state,processing_attempts,processing_error FROM articles WHERE id=${articleId}`;
+  assert.deepEqual({ ...article }, { processing_state: "new", processing_attempts: 2, processing_error: "prior temporary failure" });
+  assert.equal((await sql`SELECT 1 FROM analyses WHERE article_id=${articleId}`).length, 0, "an interrupted chain commits no terminal judgement");
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0);
+  const receipts = await sql`SELECT purpose,status FROM receipts WHERE subject=${`article:${articleId}@1`} ORDER BY purpose`;
+  assert.deepEqual(receipts.map(r => [r.purpose, r.status]), [["prefilter_article", "received"], ["score_article", failScore ? "failed" : "received"]]);
+  assert.equal((await sql`SELECT state FROM pgboss.job WHERE id=${jobId}`)[0]!.state, "retry", "pg-boss owns restart recovery");
+  const restarted = worker(queue); await restarted.ready;
+  await pollFor(async () => (await sql`SELECT state FROM pgboss.job WHERE id=${jobId}`)[0]?.state === "completed", "completed retry", 12_000);
+  restarted.child.kill("SIGTERM"); await restarted.done;
+  assert.equal(active.calls.filter(s => s === "prefilter").length, 1);
+  assert.equal(active.calls.filter(s => s === "structure").length, 1);
+  assert.equal(active.calls.filter(s => s === "score").length, failScore ? 3 : 2, "two ordered successful scores, only a rejected request repeats");
+  assert.equal(active.calls.filter(s => s === "understand").length, 1);
+  const [result] = await sql`SELECT selected,score,receipt_ids FROM analyses WHERE article_id=${articleId}`;
+  assert.equal(result!.selected, true); assert.equal(result!.score, SELECTING_SCORE); assert.equal(result!.receipt_ids.length, 5);
+  assert.equal((await sql`SELECT processing_attempts FROM articles WHERE id=${articleId}`)[0]!.processing_attempts, 0);
+});
+
+test("an unresolved current identity rejects without falling back to summarize or mending", async () => {
+  const beforeLen = requests.length;
+  const text = "BAD_STRUCT: We released Manus 2.0 on September 28. Today we explain Game Dev's editing workflow.";
+  await assert.rejects(runAnalysis({ id: `identity-${tag()}`, revision: 1, title: "BAD_STRUCT Manus Game Dev", url: "https://example.org/news", author: null,
+    publishedAt: new Date("2026-10-02T00:00:00Z"), bodyStatus: "ok", bodyText: text, excerpt: null, media: [], xPost: null,
+    source: { name: "Fixture", kind: "rss", tier: "T1", firstParty: true } }));
+  const seen = requests.slice(beforeLen).map((r) => r.step);
+  assert.ok(seen.includes("structure"));
+  // On the selected path structure and understand run in parallel; a structure failure still aborts
+  // before mend/summarize so no broken analysis is produced.
+  assert.equal(seen.filter((s) => s === "summarize" || s === "wording").length, 0);
+});
+
+const missingArticle = (changes: Partial<AnalyzeInputArticle> = {}): AnalyzeInputArticle => ({
+  id: `missing-${tag()}`, revision: 1, title: "公链/基础设施", url: "https://example.org/news", author: null,
+  publishedAt: new Date("2026-10-02T00:00:00Z"), bodyStatus: "unconfirmed", bodyText: null,
+  excerpt: null, media: [], xPost: null,
+  source: { name: "Fixture", kind: "rss", tier: "T1", firstParty: true }, ...changes,
+});
+const runFresh = (input: AnalyzeInputArticle) => runAnalysis(input, { attemptTag: tag() });
+
+test("title-only articles wait for evidence without a model call (no prefilter label could count)", async () => {
+  const beforeLen = requests.length;
+  const run = await runFresh(missingArticle({ bodyText: " \n", excerpt: " " }));
+  const out = normalizeAnalysis(run);
+  assert.deepEqual(requests.slice(beforeLen), []);
+  assert.equal(out.relevance, "unknown");
+  assert.equal(out.score, null);
+  assert.equal(out.selected, false);
+  assert.equal(out.titleZh, "");
+  assert.equal(out.summaryZh, "");
+  assert.equal(isPoolEligible({ participationMode: "editorial", relevance: out.relevance, score: out.score, title: out.titleZh, summary: out.summaryZh }), false);
+});
+
+test("real body, feed excerpt and quoted text still receive both scores and writing", async (t) => {
+  for (const changes of [{ bodyText: "来源确认公链/基础设施。" }, { excerpt: "来源确认公链/基础设施。" },
+    { xPost: { text: "支持", quoted: { text: "来源确认公链/基础设施。" } } }]) await t.test(JSON.stringify(changes), async () => {
+    const beforeLen = requests.length;
+    const out = normalizeAnalysis(await runFresh(missingArticle(changes)));
+    const seen = requests.slice(beforeLen).map((r) => r.step);
+    assert.equal(seen.filter((step) => step === "score").length, 2);
+    assert.ok(seen.includes("understand"));
+    assert.equal(out.relevance, "pass");
+    assert.equal(out.selected, true);
+  });
+});
+
+test("an empty or link-only original post keeps scoring and verbatim publication", async (t) => {
+  for (const text of ["", "https://example.org/launch"]) await t.test(text || "media-only", async () => {
+    const beforeLen = requests.length;
+    const run = await runFresh(missingArticle({ xPost: { text, media: [] } }));
+    const out = normalizeAnalysis(run);
+    const seen = requests.slice(beforeLen).map((r) => r.step);
+    assert.equal(seen.filter((step) => step === "score").length, 2);
+    assert.equal(seen.filter((step) => step === "understand" || step === "summarize").length, 0);
+    assert.equal(run.writing?.kind, "verbatim");
+    assert.equal(out.relevance, "pass");
+    assert.equal(out.selected, true);
+    assert.equal(isPoolEligible({ participationMode: "editorial", relevance: out.relevance, score: out.score, title: out.titleZh, summary: out.summaryZh, originalPost: true }), true);
+  });
+});
+
+test("a later material revision can be scored after the title-only revision waits", async () => {
+  const input = missingArticle();
+  assert.equal(normalizeAnalysis(await runFresh(input)).relevance, "unknown");
+  const beforeLen = requests.length;
+  const out = normalizeAnalysis(await runFresh({ ...input, revision: 2, bodyStatus: "ok", bodyText: "来源确认公链/基础设施。" }));
+  assert.equal(requests.slice(beforeLen).filter((r) => r.step === "score").length, 2);
+  assert.equal(out.relevance, "pass");
+  assert.equal(out.selected, true);
+});
+
+const consistencyMaterial = (name: string) => ({ sourceId: SOURCE, url: `https://example.org/${SOURCE}/${name}`, title: `A lab releases a model ${name}`,
+  bodyText: `A lab released a model ${name}. ` + "The release includes benchmark results and pricing details. ".repeat(12),
+  bodyStatus: "ok" as const, via: "fetch" as const, publishedAt: new Date(Date.now() - 60_000) });
+
+test("a late successful analysis preserves newer input awaiting processing", async () => {
+  const input = consistencyMaterial("stale-success");
+  const { articleId } = await upsertMaterial(input);
+  const waiting = { entered: gate(), release: gate() };
+  prefilterHold = waiting;
+  const pending = processArticle(articleId);
+  await waiting.entered.promise;
+  try {
+    const revised = await upsertMaterial({ ...input, title: "The lab corrects the release", bodyText: "Corrected benchmark and pricing details. ".repeat(12) });
+    assert.equal(revised.revised, true);
+  } finally {
+    prefilterHold = null;
+    waiting.release.open();
+  }
+  const result = await pending;
+  const [current] = await sql`SELECT revision,processing_state,processing_error FROM articles WHERE id=${articleId}`;
+  assert.deepEqual({ ...current }, { revision: 2, processing_state: "new", processing_error: null },
+    "the recovery sweep must still see the new revision as unprocessed");
+  assert.equal(result.state, "stale");
+  const analyses = await sql`SELECT input_revision FROM analyses WHERE article_id=${articleId}`;
+  assert.deepEqual(analyses.map(r => r.input_revision), [1], "the obsolete result is retained only against its original input");
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0);
+});
+
+test("a failed analysis commit rolls back its judgement and receipt completion; retry reuses the saved responses", async () => {
+  const { articleId } = await upsertMaterial(consistencyMaterial("atomic-commit"));
+  const subject = `article:${articleId}@1`;
+  await sql.unsafe(`CREATE FUNCTION reject_analysis_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN IF NEW.processing_state = 'analyzed' THEN RAISE EXCEPTION 'injected analysis commit failure'; END IF; RETURN NEW; END $$`);
+  await sql.unsafe("CREATE TRIGGER reject_analysis_completion BEFORE UPDATE ON articles FOR EACH ROW EXECUTE FUNCTION reject_analysis_completion()");
+  try {
+    assert.equal((await processArticle(articleId)).state, "retrying");
+  } finally {
+    await sql.unsafe("DROP TRIGGER reject_analysis_completion ON articles");
+    await sql.unsafe("DROP FUNCTION reject_analysis_completion()");
+  }
+  assert.equal((await sql`SELECT 1 FROM analyses WHERE article_id=${articleId}`).length, 0, "a failed commit cannot leave a usable partial judgement");
+  const received = await sql`SELECT id,status FROM receipts WHERE subject=${subject} ORDER BY id`;
+  assert.ok(received.length > 0, "paid responses arrived before the business failure");
+  assert.ok(received.every(r => r.status === "received"), "receipt completion rolls back with the judgement");
+  const [failed] = await sql`SELECT processing_state,processing_error FROM articles WHERE id=${articleId}`;
+  assert.equal(failed!.processing_state, "new");
+  assert.match(failed!.processing_error, /injected analysis commit failure/);
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0);
+  const hits = provider.hits();
+  assert.equal((await processArticle(articleId)).state, "pass");
+  assert.equal(provider.hits(), hits, "retry commits the persisted responses without buying them again");
+  assert.equal((await sql`SELECT 1 FROM analyses WHERE article_id=${articleId}`).length, 1);
+  const completed = await sql`SELECT id,status FROM receipts WHERE subject=${subject} ORDER BY id`;
+  assert.deepEqual(completed.map(r => r.id), received.map(r => r.id));
+  assert.ok(completed.every(r => r.status === "completed"));
+  assert.equal((await sql`SELECT 1 FROM publications WHERE article_id=${articleId}`).length, 0, "brand-new editorial report defers initial publication to grouping (single publish)");
+  assert.equal((await sql`SELECT 1 FROM pgboss.job WHERE name=${QUEUES.group} AND data->>'articleId'=${articleId}`).length, 1, "grouping job is queued immediately after analysis");
+  await publishArticle(articleId);
+  assert.deepEqual({ ...(await sql`SELECT selected, selection_candidate FROM publications WHERE article_id=${articleId}`)[0] },
+    { selected: false, selection_candidate: true }, "saved analysis nominates a candidate while news identity is pending");
 });

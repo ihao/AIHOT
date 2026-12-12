@@ -3,10 +3,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { FIRST_ONLINE_MIGRATION, migrationPlan } from "./migration-safety.ts";
+import { FIRST_ONLINE_MIGRATION, migrationDataPlacementViolations, migrationPlan } from "./migration-safety.ts";
 import { MIGRATION_HISTORY_BASE } from "../site/migration-history.ts";
 
-const isMigration = (file: string) => /^(database\/migrations|modules\/[^/]+\/migrations)\/[^/]+\.sql$/.test(file);
+const isEngineMigration = (file: string) => /^database\/migrations\/[^/]+\.sql$/.test(file);
+const isModuleMigration = (file: string) => /^modules\/[^/]+\/migrations\/[^/]+\.sql$/.test(file);
+const isMigration = (file: string) => isEngineMigration(file) || isModuleMigration(file);
 
 export function checkMigrations(root: string, base: string, historyBase?: string): string[] {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe", maxBuffer: 16 * 1024 * 1024 });
@@ -34,8 +36,10 @@ export function checkMigrations(root: string, base: string, historyBase?: string
       problems.push(`${file}: new migrations start at ${String(FIRST_ONLINE_MIGRATION).padStart(4, "0")} and use NNNN_name.sql`);
       continue;
     }
-    try { migrationPlan(readFileSync(path.join(root, file), "utf8")); }
-    catch (error) { problems.push(`${file}: ${(error as Error).message}`); }
+    const sqlText = readFileSync(path.join(root, file), "utf8");
+    try { migrationPlan(sqlText); }
+    catch (error) { problems.push(`${file}: ${(error as Error).message}`); continue; }
+    for (const issue of migrationDataPlacementViolations(sqlText)) problems.push(`${file}: ${issue}`);
   }
   return problems;
 }

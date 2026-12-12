@@ -11,7 +11,8 @@ test("cached BTC markup stays identical when the hydration clock crosses fifteen
   const transformed = await transformWithOxc(source, "BtcPriceBar.tsx", { jsx: { runtime: "automatic" } });
   const compiled = transformed.code
     .replaceAll('"react/jsx-runtime"', JSON.stringify(import.meta.resolve("react/jsx-runtime")))
-    .replaceAll('"react"', JSON.stringify(import.meta.resolve("react")))
+    .replaceAll('"@aihot/contracts/i18n"', JSON.stringify(import.meta.resolve("@aihot/contracts/i18n")))
+    .replaceAll('"react"' , JSON.stringify(import.meta.resolve("react")))
     .replaceAll('"../../lib/btc-market"', JSON.stringify(new URL("../app/lib/btc-market.ts", import.meta.url).href));
   const { BtcPriceBar } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
   const at = Date.parse("2026-10-04T16:00:00Z");

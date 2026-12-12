@@ -4,7 +4,7 @@
 // new work only.
 import type { AdminModels, BeforeJson } from "@aihot/contracts/admin";
 import { sql } from "../db.ts";
-import { capabilities, capabilityAcceptsModel, fallbackModelFor, invalidateModelCache, modelSources } from "../editorial/models.ts";
+import { capabilities, capabilityAcceptsModel, fallbackModelFor, modelSources, setModelOverride } from "../editorial/models.ts";
 import { MODELS } from "../providers/llm.ts";
 import { modelCircuits } from "../providers/circuit.ts";
 import { audit } from "../audit.ts";
@@ -36,7 +36,7 @@ export async function modelsOverview(days = 7): Promise<BeforeJson<AdminModels>>
     modelSources(),
     modelCircuits(),
     sql<UsageRow[]>`
-      SELECT r.purpose, a.model, r.request->>'promptVersion' AS prompt_version, a.service, count(*)::int AS calls,
+      SELECT r.purpose, a.service, a.model, r.request->>'promptVersion' AS prompt_version, count(*)::int AS calls,
              count(*) FILTER (WHERE a.status = 'received')::int AS ok,
              count(*) FILTER (WHERE a.status = 'failed')::int AS failed,
              count(*) FILTER (WHERE a.status = 'unknown')::int AS unknown,
@@ -53,7 +53,7 @@ export async function modelsOverview(days = 7): Promise<BeforeJson<AdminModels>>
     sql<{ service: string; model: string; currency: string; input_per_mtok: string | null; output_per_mtok: string | null; cached_per_mtok: string | null }[]>`
       SELECT service, model, currency, input_per_mtok, output_per_mtok, cached_per_mtok FROM service_prices`,
     sql<BeforeJson<AdminModels["history"][number]>[]>`
-      SELECT created_at AS at, actor, subject, reason, before, after FROM audit_log WHERE action = 'models.switch' ORDER BY created_at DESC LIMIT 30`,
+      SELECT id::int AS id, created_at AS at, actor, subject, reason, before, after FROM audit_log WHERE action = 'models.switch' ORDER BY created_at DESC LIMIT 30`,
     sql<{ id: string; label: string; sample_size: number; prompt_version: string | null; models: string[]; summary: unknown; created_at: Date }[]>`
       SELECT id, label, sample_size, prompt_version, models,
              (SELECT coalesce(jsonb_object_agg(key, value - 'sweep'), '{}'::jsonb) FROM jsonb_each(r.summary)) AS summary,
@@ -102,6 +102,7 @@ export async function modelsOverview(days = 7): Promise<BeforeJson<AdminModels>>
         .filter((u) => c.purposes.includes(u.purpose))
         .map((u) => {const tokens=tokenTotals(u.token_usages);return ({
           purpose: u.purpose,
+          service: u.service,
           model: u.model,
           promptVersion: u.prompt_version,
           calls: u.calls,
@@ -134,12 +135,7 @@ export async function switchModel(capability: string, model: string | null, reas
     if (!capabilityAcceptsModel(c, spec)) throw Object.assign(new Error("this capability needs a vision model"), { statusCode: 400 });
   }
   const before = (await modelSources())[capability];
-  if (model === null) await sql`DELETE FROM settings WHERE key = ${`models.${capability}`}`;
-  else {
-    await sql`INSERT INTO settings (key, value, updated_by) VALUES (${`models.${capability}`}, ${sql.json({ model })}, ${actor})
-              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
-  }
-  invalidateModelCache();
+  await setModelOverride(capability, model, actor);
   const after = (await modelSources())[capability];
   await audit(actor, "models.switch", `capability:${capability}`, reason, before ?? null, after ?? null);
   return { capability, before, after };

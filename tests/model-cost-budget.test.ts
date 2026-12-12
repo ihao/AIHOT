@@ -5,7 +5,7 @@ import { closeDb, sql } from '@aihot/backend/db';
 import { paidRequest, BudgetExceededError, logicalKeyFor, ProviderRejectedError, rejectReceivedResponse, type ReceiptRequest } from '@aihot/backend/providers/receipts';
 import { chatJsonRequestIdentity, chatJson } from '@aihot/backend/providers/llm';
 import { benchmarkModelCostOverview, lockModelCost, modelCostOverview, modelTokenUsage, reserveModelCost } from '@aihot/backend/providers/model-cost';
-import { ensureEmbeddings } from '@aihot/backend/providers/embeddings';
+import { EMBEDDING_DIMS, ensureEmbeddings } from '@aihot/backend/providers/embeddings';
 import { sha256 } from '@aihot/backend/lib/ids';
 import { autoReleaseUnknownReceipts, releaseReceipt } from '@aihot/backend/operations/recover';
 import { z } from 'zod';
@@ -234,7 +234,7 @@ test('metadata bounds the max_tokens value actually sent when model extras overr
 });
 
 test('embedding batches reserve actual serialized text and settle input-only usage',async()=>{
-  const provider=await stub((_hit,req)=>({data:JSON.parse(req.body).input.map((_t:string,index:number)=>({index,embedding:Array.from({length:1024},(_,i)=>i===0?1:0)})),usage:{prompt_tokens:4,total_tokens:4}}));
+  const provider=await stub((_hit,req)=>({data:JSON.parse(req.body).input.map((_t:string,index:number)=>({index,embedding:Array.from({length:EMBEDDING_DIMS},(_,i)=>i===0?1:0)})),usage:{prompt_tokens:4,total_tokens:4}}));
   const [previous]=await sql`SELECT * FROM service_prices WHERE service='dashscope' AND model='text-embedding-v4'`;
   const [previousEvidence]=await sql`SELECT * FROM ninebtc_model_price_evidence WHERE service='dashscope' AND model='text-embedding-v4'`;
   await sql`INSERT INTO service_prices(service,model,currency,input_per_mtok,output_per_mtok)
@@ -245,7 +245,7 @@ test('embedding batches reserve actual serialized text and settle input-only usa
   await enable();
   try {
     const id=prefix+'-vector';const vectors=await ensureEmbeddings([{id,text:'中文😀'}]);
-    assert.equal(vectors.get(id)?.length,1024,'the real embedding dimension contract remains unchanged');
+    assert.equal(vectors.get(id)?.length,EMBEDDING_DIMS,'reserves and settles the configured vector dimension');
     const row=(await sql`SELECT a.* FROM receipt_attempts a JOIN receipts r ON r.id=a.receipt_id WHERE r.subject=${'article:'+id}`)[0]!;
     assert.ok(row.model_cost_reserved_cny>0);assert.equal(row.model_cost_cny,.000002);assert.equal(row.model_cost_state,'estimated');
     assert.ok(row.model_cost_bounds.inputTokens>=Buffer.byteLength(JSON.stringify(['中文😀'])));

@@ -35,7 +35,7 @@ test("new market quote cannot alter an article's ingestion quote or grant public
   await sql`INSERT INTO sources (id,name,kind,participation_mode,next_fetch_at) VALUES (${source}, 'BTC API fixture','rss','editorial','2100-01-01')`;
   await sql`INSERT INTO btc_usd_quotes (price_usd,trade_id,quoted_at,fetched_at)
       VALUES (61000.25,123,clock_timestamp() - interval '1 second',clock_timestamp())`;
-  const id = (await upsertMaterial({ sourceId: source, url: `https://example.com/${source}`, title: "BTC fixture", bodyText: "BTC news", via: "fetch", publishedAt: new Date() })).articleId;
+  const id = (await upsertMaterial({ sourceId: source, url: `https://example.com/${source}`, title: "BTC fixture", bodyText: "BTC news", via: "fetch", publishedAt: new Date(Date.now() - 60_000) })).articleId;
   const privateItem = await app.inject({ method: "GET", url: `/api/site/items/${id}` });
   assert.equal(privateItem.statusCode, 404, "the market quote grants no public authority");
   await sql`INSERT INTO analyses (article_id,input_revision,origin,relevance,title_zh,summary_zh,category,selected,score)

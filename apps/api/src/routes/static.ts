@@ -5,12 +5,13 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { EDITION_TIMES, SITE } from "@aihot/site";
-import { CONTACT_ALIASES, PUBLIC_INTERFACE_VERSION } from "@aihot/contracts/http-policy";
+import { ENGLISH } from "@aihot/contracts/english";
+import { CONTACT_ALIASES, PUBLIC_INTERFACE_VERSION, robotsForReaders, STANDARD_ROOT_ICONS } from "@aihot/contracts/http-policy";
 import { PUBLIC_API_CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { REPO_ROOT, config } from "@aihot/backend/config";
-import { applyPublicHeaders, sendTextWithEtag } from "../http/respond.ts";
+import { applyPublicHeaders, etagMatches, sendTextWithEtag } from "../http/respond.ts";
 import { loadSitemap } from "@aihot/backend/publication/sitemap";
-import { llmsTxt, loadLlmsAvailability } from "@aihot/backend/publication/llms";
+import { llmsTxt, llmsTxtEn, loadLlmsAvailability } from "@aihot/backend/publication/llms";
 import { loadContact } from "@aihot/backend/site/contact";
 
 const PUBLIC = path.join(REPO_ROOT, "site/public");
@@ -81,6 +82,7 @@ async function loadFile(file: string, fill = false): Promise<Entry> {
   if (cached && cached.mtime === s.mtimeMs) return cached;
   let body = await readFile(file);
   if (fill && body.includes("{{")) body = Buffer.from(fillPlaceholders(body.toString("utf8"), /\.(json|webmanifest)$/.test(file)));
+  if (file === path.join(PUBLIC, "robots.txt")) body = Buffer.from(robotsForReaders(body.toString("utf8")));
   const entry = { body, etag: etagOf(body), mtime: s.mtimeMs };
   fileCache.set(file, entry);
   return entry;
@@ -90,8 +92,9 @@ function sendEntry(req: FastifyRequest, reply: FastifyReply, entry: Entry, opts:
   if (opts.publicApi) applyPublicHeaders(reply);
   reply.header("Content-Type", opts.type);
   reply.header("Cache-Control", opts.cacheControl);
+  if (/^text\/|json|xml|svg|javascript|yaml|x-sh/i.test(opts.type)) reply.header("Vary", "Accept-Encoding");
   reply.header("ETag", entry.etag);
-  if (req.headers["if-none-match"] === entry.etag) return reply.code(304).send();
+  if (etagMatches(req.headers["if-none-match"], entry.etag)) return reply.code(304).send();
   return reply.send(entry.body);
 }
 
@@ -129,6 +132,14 @@ export function registerStatic(app: FastifyInstance) {
     return sendTextWithEtag(req, reply, text, { etagPrefix: "llms", cacheControl: "public, max-age=300, must-revalidate", contentType: "text/plain; charset=utf-8" });
   });
 
+  if (ENGLISH) {
+    app.get("/en/llms.txt", async (req, reply) => {
+      const text = llmsTxtEn(await loadLlmsAvailability());
+      applyPublicHeaders(reply, { cors: false });
+      return sendTextWithEtag(req, reply, text, { etagPrefix: "en-llms", cacheControl: "public, max-age=300, must-revalidate", contentType: "text/plain; charset=utf-8" });
+    });
+  }
+
   // The site's public files (site/public/), placeholders filled in; one the site does not have is a 404.
   app.get("/robots.txt", (req, reply) => sendFile(req, reply, path.join(PUBLIC, "robots.txt"), { cacheControl: "public, max-age=3600", fill: true }));
   app.get("/.well-known/security.txt", (req, reply) => sendFile(req, reply, path.join(PUBLIC, ".well-known/security.txt"), { cacheControl: "public, max-age=86400", fill: true }));
@@ -143,7 +154,7 @@ export function registerStatic(app: FastifyInstance) {
   }
 
   // The site's icons (site/brand/): the standard ones, then any others it keeps at the root.
-  for (const icon of ["favicon.ico", "icon.png", "icon-192.png", "apple-icon.png", "logo.svg", ...SITE.rootIcons]) {
+  for (const icon of [...STANDARD_ROOT_ICONS, ...SITE.rootIcons]) {
     app.get(`/${icon}`, (req, reply) => sendFile(req, reply, path.join(BRAND, icon), { cacheControl: ICON_CACHE }));
   }
 

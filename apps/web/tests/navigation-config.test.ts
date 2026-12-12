@@ -25,7 +25,7 @@ const api = createServer((req, res) => {
 });
 before(async () => {
   web = await startWebServer(api);
-  browser = await chromium.launch({ channel: "chromium" });
+  browser = await chromium.launch({ chromiumSandbox: true, channel: "chromium" });
 });
 after(async () => { await browser?.close(); await web?.stop(); });
 

@@ -1,3 +1,4 @@
+import { collectionEnabled } from "@aihot/backend/config";
 import type { BtcUsdQuote } from "@aihot/contracts/market";
 import { sql, type Db } from "@aihot/backend/db";
 import { guardedFetch } from "@aihot/backend/lib/http-fetch";
@@ -21,7 +22,7 @@ export function parseCoinbaseTicker(payload: unknown, fetchedAt: Date): { priceU
 
 /** Only the worker calls upstream. Errors leave saved quotes intact and fail the recorded cron run. */
 export async function collectBtcUsdQuote(options: { db?: Db; fetch?: typeof guardedFetch; now?: () => Date } = {}): Promise<BtcUsdQuote | null> {
-  if (process.env.COLLECT_ENABLED !== "true") return null;
+  if (!collectionEnabled()) return null;
   const response = await (options.fetch ?? guardedFetch)(COINBASE_TICKER, {
     timeoutMs: 10000, maxBytes: 16384, maxRedirects: 0,
     route: "egress", headers: { accept: "application/json" },

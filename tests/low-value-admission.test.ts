@@ -11,6 +11,7 @@ import { publishArticle } from "@aihot/backend/publication/publish";
 import { loadItemShare } from "@aihot/backend/publication/og";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { groupArticle } from "@aihot/backend/events/group";
+import { sweepUngrouped } from "@aihot/backend/jobs/events";
 import { processArticle } from "@aihot/backend/jobs/content";
 import { buildApp } from "../apps/api/src/app.ts";
 
@@ -25,7 +26,7 @@ after(async () => { await app.close(); await stopBoss(); await closeDb(); });
 
 async function fixture(name: string, score: number | null, label = "PASS", selected = false) {
   const { articleId: id } = await upsertMaterial({ sourceId: source, url: `https://example.org/${key}/${name}`,
-    title: `${key} ${name}`, bodyText: 'Original material retained for audit.', bodyStatus: 'ok', via: 'fetch', publishedAt: new Date() });
+    title: `${key} ${name}`, bodyText: 'Original material retained for audit.', bodyStatus: 'ok', via: 'fetch', publishedAt: new Date(Date.now() - 60_000) });
   const [receipt] = await sql`INSERT INTO receipts(logical_key,service,purpose,status,response)
     VALUES (${`${key}-${name}`},'dashscope','score_article','completed',${sql.json({ attentionScore: score })}) RETURNING id`;
   await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh,score,selected,receipt_ids,output)
@@ -55,7 +56,7 @@ test('zero, nine, missing scores and historical UNKNOWN cannot reach any public 
     assert.equal(p!.eligible,false,name);
     assert.equal(p!.selected,false,name);
     for (const path of [`/api/site/items/${id}`,`/items/${id}/markdown`]) {
-      assert.equal((await app.inject(path)).statusCode,404,`${name}: ${path}`);
+      assert.equal((await app.inject(path)).statusCode,path.startsWith("/api/") ? 410 : 404,`${name}: ${path}`);
     }
     assert.equal(await loadItemShare(id),null,name);
     for (const path of ['/api/site/pool','/api/v1/items?mode=all','/feed/all.xml',
@@ -75,7 +76,8 @@ test('zero, nine, missing scores and historical UNKNOWN cannot reach any public 
 test('recovered low-value and UNKNOWN analyses do not buy grouping calls or repeatedly queue recovery', async () => {
   for (const [name,score,label] of [['recover-low',9,'PASS'],['recover-unknown',90,'UNKNOWN']] as const) {
     const id=await fixture(name,score,label);
-    await sql`UPDATE articles SET grouping_status='pending',grouped_at=NULL WHERE id=${id}`;
+    await sql`UPDATE articles SET grouping_status='pending',grouped_at=NULL,processing_state='analyzed',created_at=now()-interval '6 minutes' WHERE id=${id}`;
+    assert.equal((await sweepUngrouped()).enqueued, 0, 'sweep cannot revive a withdrawn judgement');
     assert.equal((await processArticle(id)).state,'already-analyzed');
     assert.equal((await groupArticle(id)).verdict,'standalone');
     assert.equal((await sql`SELECT count(*)::int AS n FROM receipts WHERE logical_key=${`${key}-${name}`}`)[0]!.n,1);
@@ -89,7 +91,7 @@ test('ten remains in all, valid selections remain selected and manual zero canno
   assert.ok((await app.inject('/api/v1/items?mode=all')).body.includes(ten));
   assert.ok((await app.inject('/api/v1/items?mode=selected')).body.includes(selected));
   await overrideFields(selected,{fields:{score:0},reason:'verified correction',version:0},'test');
-  assert.equal((await app.inject(`/api/site/items/${selected}`)).statusCode,404);
+  assert.equal((await app.inject(`/api/site/items/${selected}`)).statusCode,410);
   assert.equal((await groupArticle(selected)).verdict,'standalone');
   assert.equal((await sql`SELECT selection_adds_value FROM articles WHERE id=${selected}`)[0]!.selection_adds_value,true,'a withheld group job cannot revoke the saved value judgement');
   assert.equal(Number((await sql`SELECT score FROM analyses WHERE article_id=${selected}`)[0]!.score),90);

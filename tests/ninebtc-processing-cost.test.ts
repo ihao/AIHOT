@@ -34,7 +34,7 @@ test("stale, undated and future queued articles stop before extraction, queueing
 });
 
 test("a source paused after queueing stops manual recovery too; existing analyses stay intact", async () => {
-  const { articleId } = await upsertMaterial({ sourceId: source, title: "recent", url: "https://example.invalid/recent", publishedAt: new Date(), via: "fetch" });
+  const { articleId } = await upsertMaterial({ sourceId: source, title: "recent", url: "https://example.invalid/recent", publishedAt: new Date(Date.now() - 60_000), via: "fetch" });
   assert.equal(await skipIneligibleProcessing(articleId), false);
   await sql`UPDATE sources SET enabled = false WHERE id = ${source}`;
   assert.deepEqual(await processArticle(articleId, { attemptTag: "explicit-recovery" }), { state: "skipped" });
@@ -78,7 +78,7 @@ test("all report kinds are automatic without replaying historical report gaps", 
 });
 
 test("a completed current-revision analysis is preserved without a paid replay after an upstream upgrade", async () => {
-  const { articleId } = await upsertMaterial({ sourceId: source, title: "already processed", url: "https://example.invalid/already-processed", publishedAt: new Date(), bodyText: "Stored source material", bodyStatus: "ok", via: "fetch" });
+  const { articleId } = await upsertMaterial({ sourceId: source, title: "already processed", url: "https://example.invalid/already-processed", publishedAt: new Date(Date.now() - 60_000), bodyText: "Stored source material", bodyStatus: "ok", via: "fetch" });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, title_zh, summary_zh, score, selected)
     VALUES (${articleId}, 1, 'rule', 'pass', '已完成的历史标题', '已完成的历史摘要', 80, true)`;
   await sql`UPDATE articles SET processing_state = 'analyzed', grouping_status = 'complete', processing_error = 'saved operational history',
@@ -95,7 +95,7 @@ test("a completed current-revision analysis is preserved without a paid replay a
 });
 
 async function savedFixture(name: string, state = "analyzed") {
-  const { articleId } = await upsertMaterial({ sourceId: source, title: name, url: `https://example.invalid/${name}`, publishedAt: new Date(), bodyText: "Stored original source material. ".repeat(20), bodyStatus: "ok", via: "fetch" });
+  const { articleId } = await upsertMaterial({ sourceId: source, title: name, url: `https://example.invalid/${name}`, publishedAt: new Date(Date.now() - 60_000), bodyText: "Stored original source material. ".repeat(20), bodyStatus: "ok", via: "fetch" });
   const [analysis] = await sql<{id:number}[]>`INSERT INTO analyses(article_id,input_revision,origin,prompt_version,relevance,title_zh,summary_zh,score,selected)
     VALUES(${articleId},1,'rule','pre-upgrade-prompt','pass','保存的新闻标题','保存的新闻摘要',60,false) RETURNING id`;
   await sql`UPDATE articles SET processing_state=${state} WHERE id=${articleId}`;
@@ -192,7 +192,7 @@ test("explicit manual re-evaluation and a new input revision can still buy their
       await publishArticle(articleId);
       if(kind==="manual")await sql`UPDATE articles SET manual_processing=true,processing_state='new',processing_attempt_tag='admin:explicit-re-evaluation' WHERE id=${articleId}`;
       else {
-        const revised=await upsertMaterial({sourceId:source,url:`https://example.invalid/allowed-${kind}`,title:"Revised source material",bodyText:"A new original material revision. ".repeat(20),bodyStatus:"ok",publishedAt:new Date(),via:"fetch"});
+        const revised=await upsertMaterial({sourceId:source,url:`https://example.invalid/allowed-${kind}`,title:"Revised source material",bodyText:"A new original material revision. ".repeat(20),bodyStatus:"ok",publishedAt:new Date(Date.now() - 60_000),via:"fetch"});
         assert.equal(revised.revised,true);
       }
       const hits=provider.hits();
@@ -306,7 +306,7 @@ test("completed non-editorial manual work and extracted signals close their manu
     await sql`UPDATE articles SET body_status = 'ok' WHERE id = ${extracted}`;
     const jobId = await queueProcessing(extracted);
     assert.ok(jobId);
-    assert.equal((await sql`SELECT name FROM pgboss.job WHERE id = ${jobId}`)[0]!.name, QUEUES.group);
+    assert.equal((await sql`SELECT name FROM pgboss.job WHERE id = ${jobId}`)[0]!.name, QUEUES.groupSignal);
     assert.equal((await sql`SELECT manual_processing FROM articles WHERE id = ${extracted}`)[0]!.manual_processing, false, "successful extraction-to-group handoff ends the manual exception atomically");
   } finally { await sql`UPDATE sources SET participation_mode = 'editorial' WHERE id = ${source}`; }
 });

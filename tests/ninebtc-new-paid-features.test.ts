@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { sql, closeDb } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { readerOf, seenOnCard } from "@aihot/backend/events/cards";
+import { readerOf, checkIndependentEcho } from "@aihot/backend/events/selection-value";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 
@@ -20,7 +20,7 @@ test("the site upgrade does not buy the new reader-card comparison for a matchin
   await sql`INSERT INTO sources(id,name,kind,tier) VALUES (${source},'Card source','rss','T1')`;
   const ids: string[] = [];
   for (const suffix of ["shown", "candidate"]) {
-    const { articleId } = await upsertMaterial({ sourceId: source, url: `https://example.org/${source}/${suffix}`, title: "以太坊发布协议更新", bodyText: "以太坊发布协议更新。", bodyStatus: "ok", publishedAt: new Date(), via: "fetch" });
+    const { articleId } = await upsertMaterial({ sourceId: source, url: `https://example.org/${source}/${suffix}`, title: "以太坊发布协议更新", bodyText: "以太坊发布协议更新。", bodyStatus: "ok", publishedAt: new Date(Date.now() - 60_000), via: "fetch" });
     await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,category,title_zh,summary_zh,score,selected)
       VALUES (${articleId},1,'rule','pass','infrastructure','以太坊发布协议更新','以太坊发布协议更新。',90,true)`;
     await sql`UPDATE articles SET grouping_status='complete',selection_adds_value=true WHERE id=${articleId}`;
@@ -30,6 +30,6 @@ test("the site upgrade does not buy the new reader-card comparison for a matchin
   const reader = await readerOf(ids[1]!);
   assert.ok(reader);
   const calls = provider.hits();
-  assert.equal(await seenOnCard(reader, null), null);
+  assert.deepEqual(await checkIndependentEcho(reader, null), { receipts: [] });
   assert.equal(provider.hits(), calls, "existing grouping remains; the new paid comparison needs an explicit site decision");
 });
