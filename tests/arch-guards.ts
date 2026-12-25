@@ -839,7 +839,8 @@ function collectPrunedTablesFromCallGraph(
  */
 export function engineRetentionPrunedTables(root: string): Set<string> {
   const cache = new Map<string, IndexedFile>();
-  const entryFile = "packages/backend/src/operations/retention.ts";
+  const entryFile = existsSync(path.join(root, "packages/backend/src/admin/retention.ts"))
+    ? "packages/backend/src/admin/retention.ts" : "packages/backend/src/operations/retention.ts";
   const info = indexFileForCallGraph(root, entryFile, cache);
   const fn = info.defs.get("dailyRetention");
   const pruned = fn ? collectPrunedTablesFromCallGraph(root, entryFile, fn, "packages/backend/src/", cache) : new Set<string>();

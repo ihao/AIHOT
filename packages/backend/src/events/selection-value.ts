@@ -1,3 +1,4 @@
+import { PAID_FEATURES } from "@aihot/site";
 // Plane 4: decoupled selection reading-value judgement and independent-source echo handling.
 // Runs ONLY for selection candidates (readerOf !== null) whose fact does not already hold an
 // ordinary selected card, plus revised kept candidates and factless historical/composite
@@ -71,7 +72,7 @@ export async function readerOf(articleId: string): Promise<Reader | null> {
     JOIN sources s ON s.id = a.source_id
     JOIN LATERAL (
       SELECT title_zh, summary_zh, selected FROM analyses x
-      WHERE x.article_id = a.id ORDER BY input_revision DESC, id DESC LIMIT 1
+      WHERE x.article_id = a.id AND x.input_revision = a.revision ORDER BY input_revision DESC, id DESC LIMIT 1
     ) an ON true
     LEFT JOIN editorial_overrides o ON o.article_id = a.id
     WHERE a.id = ${articleId} AND s.participation_mode = 'editorial' AND an.selected
@@ -163,6 +164,7 @@ export async function checkIndependentEcho(
   queryVec?: Int8Vector | null,
 ): Promise<IndependentEchoResult> {
   const receipts: number[] = [];
+  if (!PAID_FEATURES.readerCardComparison) return { receipts };
 
   if (isIndependentSelectedSource(reader.sourceId)) {
     const only = echoesOfIndependent(reader.sourceId);

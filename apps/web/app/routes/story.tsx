@@ -1,3 +1,4 @@
+import { BtcIngestionPrice } from "../features/market/BtcIngestionPrice";
 import { TopicLinks } from "../components/ui/TopicLinks";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { IntentLink } from "../components/ui/IntentLink";
@@ -155,6 +156,7 @@ function TimelineRow({ r }: { r: StoryReportView }) {
             )}
           </>
         )}
+        <BtcIngestionPrice quote={r.btcAtIngestion} />
       </div>
     </li>
   );

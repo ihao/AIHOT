@@ -58,7 +58,7 @@ let chrome: Browser;
 let safari: Browser;
 before(async () => {
   web = await startWebServer(api);
-  chrome = await chromium.launch({ channel: "chromium" });
+  chrome = await chromium.launch({ chromiumSandbox: true, channel: "chromium" });
   safari = await webkit.launch();
 });
 after(async () => { await chrome?.close(); await safari?.close(); await web?.stop(); });
@@ -297,7 +297,7 @@ test("a side column's scrollbar is drawn only while the column moves", async () 
 // buttons past its edge.
 test("the sidebar's foot stays inside it at a browser's larger minimum font sizes", async () => {
   for (const size of [12, 16, 24]) {
-    const browser = await chromium.launch({ channel: "chromium", args: [`--blink-settings=minimumFontSize=${size}`] });
+    const browser = await chromium.launch({ chromiumSandbox: true, channel: "chromium", args: [`--blink-settings=minimumFontSize=${size}`] });
     try {
       const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
       await visit(page, `${web.origin}/agent`);

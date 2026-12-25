@@ -1,8 +1,9 @@
+import { filterKey, filterOptions } from "../../lib/feed-filters";
 // Feed filters: the channel and category choice (a row of tabs on desktop, a sheet behind the bar's filter
 // button on phones), the phone bar of 精选 and 全部, and search.
 import { useEffect, useRef, useState } from "react";
 import { Form, useNavigation, useSearchParams } from "react-router";
-import { CATEGORY_KEYS, categoryLabel, channelLabel, displayTagIn, type CategoryKey, type ChannelKey } from "@aihot/contracts/taxonomy";
+import { categoryLabel, channelLabel, displayTagIn, type CategoryKey, type ChannelKey } from "@aihot/contracts/taxonomy";
 import { SITE } from "@aihot/site";
 import { IconClose, IconFilter, IconSearch } from "../../components/icons";
 import { Presence } from "../../components/ui/Presence";
@@ -13,36 +14,14 @@ import { BarButton, PhoneBar } from "../../components/shell/PhoneBar";
 import { openSearch } from "../search/SearchOverlay";
 import { feedListPath } from "../../lib/seo";
 import { Link, useNavigate } from "../../lib/link";
-import { localizePath, pagePath, useLocale, useT, type Locale } from "../../lib/i18n";
-
-/**
- * The feed's one filter (精选 and 全部动态 alike): none, 一手, or a category. One choice at a time: picking
- * 一手 clears the category and picking a category clears 一手. Older 资讯 / X links still filter; the
- * choice then shows as none.
- */
-function filterOptions(base: string, params: URLSearchParams, noneLabel: string, locale: Locale) {
-  const option = (key: string, label: string, patch: Partial<Record<"category" | "channel", string | null>>) => {
-    const to = feedListPath(base, params, patch);
-    // Filtered feed views are noindex; keep crawler focus on the unfiltered list.
-    return { key, label, to, rel: to.includes("?") ? "nofollow" : undefined };
-  };
-  return [
-    option("all", noneLabel, { category: null, channel: null }),
-    option("firstParty", channelLabel("firstParty", locale), { category: null, channel: "firstParty" }),
-    ...CATEGORY_KEYS.map((k) => option(k, categoryLabel(k, locale), { category: k, channel: null })),
-  ];
-}
-
-function filterKey(category: CategoryKey | null, channel: ChannelKey): string {
-  return channel === "firstParty" ? "firstParty" : (category ?? "all");
-}
+import { localizePath, pagePath, useLocale, useT } from "../../lib/i18n";
 
 /** Desktop: the filter as a row of tabs beside the search field. */
 export function CategoryTabs({ base, category, channel = "all", layoutId, className = "" }: { base: string; category: CategoryKey | null; channel?: ChannelKey; layoutId: string; className?: string }) {
   const [params] = useSearchParams();
   const t = useT();
   const items = filterOptions(base, params, t("全部", "All"), useLocale()).map((o) => ({ ...o, prefetchOnPress: true }));
-  return <PillTabs items={items} active={filterKey(category, channel)} layoutId={layoutId} label={t("筛选", "Filter")} className={className} />;
+  return <PillTabs items={items} active={filterKey(category, channel, params.get("tag"))} layoutId={layoutId} label={t("筛选", "Filter")} className={className} />;
 }
 
 /**
@@ -91,14 +70,15 @@ export function FeedBar({ base, category, channel }: { base: "/" | "/all"; categ
 export function FilterButton({ base, category, channel }: { base: string; category: CategoryKey | null; channel: ChannelKey }) {
   const t = useT();
   const [sheet, setSheet] = useState(false);
-  const filtered = filterKey(category, channel) !== "all";
+  const [params] = useSearchParams();
+  const filtered = filterKey(category, channel, params.get("tag")) !== "all";
   return (
     <>
       <BarButton label={filtered ? t("筛选（已选）", "Filter (on)") : t("筛选", "Filter")} on={filtered} onClick={() => setSheet(true)}>
         <IconFilter size={21} />
         {filtered && <span aria-hidden="true" className="absolute right-[9px] top-[9px] size-[7px] rounded-full bg-accent ring-2 ring-bg" />}
       </BarButton>
-      <FilterSheet open={sheet} onClose={() => setSheet(false)} base={base} active={filterKey(category, channel)} />
+      <FilterSheet open={sheet} onClose={() => setSheet(false)} base={base} active={filterKey(category, channel, params.get("tag"))} />
     </>
   );
 }

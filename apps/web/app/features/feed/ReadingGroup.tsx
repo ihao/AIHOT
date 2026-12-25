@@ -1,3 +1,4 @@
+import { BtcIngestionPrice } from "../market/BtcIngestionPrice";
 // What folds under a card: the event's other developments of the day, and the other reports of the news
 // the card stands for. Desktop expands each inline; phones use one sheet for both.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -220,9 +221,10 @@ function Sources({ group, listed, filters, parentId }: { group: GroupInfo; liste
           {others.map((r) => (
             <li key={r.id} className="anim-fade-in flex items-baseline gap-2 py-1.5 text-ui-label">
               <span className="w-[108px] shrink-0 truncate text-ink-4">{r.source.name}</span>
-              <Link viewTransition to={`/items/${r.id}`} className={`min-w-0 flex-1 truncate transition-colors hover:text-accent ${readTone(read.has(r.id), "text-ink-2")}`}>
-                {r.title}
-              </Link>
+              <div className="min-w-0 flex-1">
+                <Link viewTransition to={`/items/${r.id}`} className={`block truncate hover:text-accent ${readTone(read.has(r.id), "text-ink-2")}`}>{r.title}</Link>
+                <BtcIngestionPrice quote={r.btcAtIngestion} />
+              </div>
               <a href={r.originalUrl} target="_blank" rel="noopener noreferrer" aria-label={t("打开原文", "Open original")} className="shrink-0 text-ink-4 transition-colors hover:text-accent">
                 <IconArrowUpRight size={13} />
               </a>
@@ -286,6 +288,7 @@ function SheetRow({ report, read }: { report: GroupReport; read: boolean }) {
           {report.source.name} · <span className="num">{monthDayTime(report.timelineAt, locale)}</span>
         </span>
         <span className={`mt-0.5 line-clamp-2 text-ui-body leading-[1.5] ${readTone(read, "text-ink-2")}`}>{report.title}</span>
+        <BtcIngestionPrice quote={report.btcAtIngestion} />
       </Link>
       <a href={report.originalUrl} target="_blank" rel="noopener noreferrer" aria-label={t("打开原文", "Open original")} className="-mr-2 grid size-11 shrink-0 place-items-center rounded-full text-ink-4 active:bg-bg-sunk">
         <IconArrowUpRight size={16} />

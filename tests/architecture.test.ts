@@ -105,18 +105,11 @@ test("workspace package.json dependencies form a cycle-free DAG and contracts st
   assert.deepEqual(cycles, [], `workspace package.json 存在循环依赖环：\n${cycles.join("\n")}`);
 });
 
-test("web routes stay isolated from backend internals and the in-process SSR bridge never reaches DB or paid providers", () => {
+test("the web reaches the backend only over HTTP", () => {
   const server = /^(?:packages\/backend\/|apps\/(?:api|worker)\/|modules\/[^/]+\/(?:backend\/|api\/|server(?:\.|$))|site\/modules\/server(?:\.|$))/;
-  const webViolations = violations([...sources("apps/web/app"), ...moduleWeb()], (file, spec) =>
+  const found = violations([...sources("apps/web"), ...moduleWeb()], (file, spec) =>
     spec === "postgres" || spec === "pg-boss" || server.test(workspaceImportPath(file, spec) ?? ""));
-  assert.deepEqual(webViolations, [], "网页只能通过统一只读请求层获取数据，不得直接引入服务端实现或数据库；共享定义放在契约中");
-
-  const bridgeForbidden = /^(?:packages\/backend\/src\/(?:db\.ts|providers\/|admin\/|jobs\/|editorial\/|events\/|sources\/|notify\/)|apps\/worker\/|modules\/[^/]+\/(?:backend\/|api\/|server(?:\.|$)))/;
-  const bridgeViolations = violations(
-    sources("apps/api/src/http").filter(({ file }) => file === "apps/api/src/http/web.ts"),
-    (file, spec) => spec === "postgres" || spec === "pg-boss" || bridgeForbidden.test(workspaceImportPath(file, spec) ?? ""),
-  );
-  assert.deepEqual(bridgeViolations, [], "apps/api/src/http/web.ts 只负责进程内分发只读请求与渲染页面，不得直接引入数据库、写模块或付费 provider");
+  assert.deepEqual(found, [], "网页通过 HTTP 读取服务端数据；共享的类型和数据定义放在契约中");
 });
 
 test("packages never import the apps, contracts stay pure, and nothing below the admin imports it", () => {
@@ -156,7 +149,7 @@ test("backend directories keep decoupled boundaries and shutdownSignal has one s
 
 // Public routes read through the public read faces; the rest are the reader's own writes (feedback) and
 // the image proxy. Admin and ingest routes may call any backend use case.
-const PRIVATE_ROUTES = new Set(["admin-auth.ts", "ingest.ts"]);
+const PRIVATE_ROUTES = new Set(["admin.ts", "admin-auth.ts", "ingest.ts"]);
 const PUBLIC_READS = [
   /^publication\//, /^site\//, /^lib\//, /^config\.ts$/, /^operations\/feedback\.ts$/, /^media\//, /^jobs\/queue\.ts$/, /^modules\.ts$/,
 ];
@@ -188,6 +181,26 @@ const OWNERS: Record<string, string> = {
   media_revocations: "media/revocations.ts", media_displays: "media/revocations.ts",
 };
 
+// 9BTC retains these retired workflow records for audit after adopting upstream publication.
+// They are not live workflow state; no production code may write them.
+const ARCHIVED_TABLES = new Set([
+  "editorial_reviews", "editorial_curations", "source_auto_public_policies",
+  "report_drafts", "report_versions", "published_reports",
+  "automatic_verifications", "automatic_curation_restorations", "event_group_waits",
+]);
+const ARCHIVED_COLUMNS = new Set(["reports.active_version_id"]);
+const MODEL_COST_COLUMNS = new Set([
+  "model_cost_reserved_cny", "model_cost_cny", "model_cost_state",
+  "model_cost_price", "model_cost_bounds", "model_cost_note",
+]);
+
+/** The receipt coordinator delegates only its amount ledger to the model-cost owner. */
+function ownsModelCostUpdate(own: string, table: string, statement: string): boolean {
+  if (own !== "providers/model-cost.ts" || table !== "receipt_attempts") return false;
+  const set = /^UPDATE\s+receipt_attempts\s+SET\s+([\s\S]*?)\bWHERE\b/i.exec(statement)?.[1];
+  const columns = set ? [...set.matchAll(/\b([a-z_]+)\s*=/gi)].map((m) => m[1]!.toLowerCase()) : [];
+  return columns.length > 0 && columns.every((column) => MODEL_COST_COLUMNS.has(column));
+}
 // Engine settings keys that belong to one owner; callers read and write them through that owner's functions.
 const SETTINGS_OWNERS: ReadonlyArray<{ pattern: RegExp; key: string; owner: string }> = [
   { pattern: /["'`]webhook\.event\./, key: "webhook.event.*", owner: "notify/agent.ts" },
@@ -201,10 +214,17 @@ test("the tables that carry a rule are written only by the code that owns it", (
   const found: string[] = [];
   for (const { file, text } of [...sources("packages/backend/src"), ...sources("apps/api/src"), ...sources("apps/worker/src"), ...modules()]) {
     const own = path.posix.relative(BACKEND, file);
-    for (const [, table] of text.matchAll(/\b(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE)\s+([a-z_]+)\b/gi)) {
-      const owner = OWNERS[table!.toLowerCase()];
-      if (owner && !own.startsWith(owner)) found.push(`${file} writes ${table} (owner ${owner})`);
+    for (const match of text.matchAll(/\b(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE)\s+([a-z_]+)\b/gi)) {
+      const table = match[1]!.toLowerCase();
+      if (ARCHIVED_TABLES.has(table)) found.push(`${file} writes archived ${table}`);
+      const owner = OWNERS[table];
+      if (owner && !own.startsWith(owner) && !ownsModelCostUpdate(own, table, text.slice(match.index))) found.push(`${file} writes ${table} (owner ${owner})`);
     }
+  }
+  const receipts = readFileSync(path.join(ROOT, BACKEND, "providers/receipts.ts"), "utf8");
+  assert.ok(specifiers(receipts).includes("./model-cost.ts"), "receipts must coordinate the amount ledger through its owner");
+  for (const delegate of ["reserveModelCost", "settleModelCost", "releaseModelCost"]) {
+    assert.match(receipts, new RegExp(`\\b${delegate}\\(tx\\b`), `receipts must delegate ${delegate} under its transaction`);
   }
   assert.deepEqual(found, []);
 });
@@ -283,7 +303,7 @@ const PRODUCTION = ["packages/backend/src", "packages/contracts/src", "apps/api/
 const modules = (kind?: RegExp) => (existsSync(path.join(ROOT, "modules")) ? sources("modules", kind).filter(({ file }) => !/\/(tests|scripts)\//.test(file)) : []);
 /** The modules' pages: each one's web.tsx and web/ folder. */
 const moduleWeb = (kind?: RegExp) => modules(kind).filter(({ file }) => /^modules\/[^/]+\/web(?:\.|\/)/.test(file));
-const production = () => [...PRODUCTION.flatMap((dir) => sources(dir)), ...modules()];
+const production = () => [...PRODUCTION.flatMap((dir) => sources(dir)), { file: "apps/web/server.ts", text: readFileSync(path.join(ROOT, "apps/web/server.ts"), "utf8") }, ...modules()];
 const words = (text: string) => new Set(text.match(/[A-Za-z_][A-Za-z0-9_]*/g));
 
 test("article identifiers use the same format at every entry point", () => {
@@ -295,11 +315,11 @@ test("article identifiers use the same format at every entry point", () => {
 // Retention and storage classification for every engine table. Site modules declare their own tables on
 // `ServerModule.tables`, keeping the open-source export free of production-only module and table names.
 const ENGINE_TABLE_RETENTION: Readonly<Record<string, TableRetentionClass>> = {
-  // Pending blue/green removal (engine web admin login retired).
-  admin_sessions: "pending_removal",
-  admin_users: "pending_removal",
+  // 9BTC keeps the split web admin and raw evidence.
+  admin_sessions: "bounded",
+  admin_users: "core",
   // Automatically pruned or payload-compacted by daily retention (operations/retention.ts) / refresh.
-  articles: "bounded",
+  articles: "core",
   deliveries: "bounded",
   delivery_leases: "bounded",
   embeddings: "bounded",
@@ -311,10 +331,22 @@ const ENGINE_TABLE_RETENTION: Readonly<Record<string, TableRetentionClass>> = {
   ingest_events: "bounded",
   job_runs: "bounded",
   media_revocations: "bounded",
-  receipts: "bounded",
+  receipts: "core",
   story_heat_hourly: "bounded",
   // Core business truth, configuration, ledgers, and 1-to-1 projections.
   analyses: "core",
+  // Preserved 9BTC archives, policies and pricing evidence.
+  automatic_curation_restorations: "core",
+  automatic_verifications: "core",
+  editorial_curations: "core",
+  editorial_reviews: "core",
+  event_group_waits: "core",
+  model_cost_policy: "core",
+  ninebtc_model_price_evidence: "core",
+  published_reports: "core",
+  report_drafts: "core",
+  report_versions: "core",
+  source_auto_public_policies: "core",
   article_discoveries: "core",
   article_revisions: "core",
   audit_log: "core",
@@ -375,11 +407,9 @@ test("every table and column is used by the code that reads and writes the datab
   const files = [...["packages/backend/src", "apps/api/src", "apps/worker/src"].flatMap((dir) => sources(dir)), ...modules()].map(({ text }) => words(text));
   const columns = await sql<{ table_name: string; column_name: string }[]>`
     SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name <> 'schema_migrations'`;
-  const { combined } = allDeclaredTableRetentions();
-  const pendingRemovalTables = new Set([...combined.entries()].filter(([, v]) => v.kind === "pending_removal").map(([t]) => t));
   const unused = new Set<string>();
   for (const { table_name: table, column_name: column } of columns) {
-    if (pendingRemovalTables.has(table)) continue;
+    if (ARCHIVED_TABLES.has(table) || ARCHIVED_COLUMNS.has(`${table}.${column}`)) continue;
     const users = files.filter((names) => names.has(table));
     if (users.length === 0) unused.add(`table ${table}`);
     // created_at is the row's own timestamp, kept on every table for operations (service_prices uses updated_at instead).
@@ -599,6 +629,7 @@ const convertsBeijingTime = (line: string) =>
   || (line.includes("+08:00") && line.includes("${"))
   || /(?:timeZone:|tz:|AT TIME ZONE) ?["']Asia\/Shanghai/.test(line);
 const CONVERTS_BEIJING_TIME: Record<string, string> = {
+  "docs/research/2026-10-16-cost-migration-audit/reconcile.mjs": "frozen standalone historical acceptance evidence; its original computation stays reproducible",
   "packages/contracts/src/time.ts": "the conversions themselves",
   "packages/backend/src/editorial/analyze.ts": "the score input keeps the form its prompt was tuned on (whole seconds without .000)",
   "site/changelog/FeatureRelease.tsx": "a changelog entry's Beijing date and time with its zone, to the minute, in dateTime",
@@ -840,6 +871,7 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
     "apps/web/app/lib/api.server.ts", // definition itself
     "apps/web/app/features/item/page.server.ts", // optional followups probe (.catch(() => null))
     "apps/web/app/routes/about.tsx", // optional contact/stats probes
+    "apps/web/app/routes/admin-login.tsx", // login options probe
     "apps/web/app/routes/agent.tsx", // optional health badge probe
   ]);
   const bareApiGet = [...sources("apps/web/app", /\.tsx?$/), ...moduleWeb(/\.tsx?$/)]
@@ -872,7 +904,7 @@ test("public web loaders use loadOr404, meta titles use titled/pageMeta, and tou
     MODULES.flatMap((m) => (m.pages ?? []).flatMap((p) => ("layout" in p ? p.pages : [p])).filter((p) => p.admin).map((p) => `modules/${m.name}/${p.file}`)),
   );
   const nonAdminRoutes = [...sources("apps/web/app/routes", /\.tsx$/), ...moduleWeb(/\.tsx$/)]
-    .filter(({ file }) => file !== "apps/web/app/routes/admin/module-layout.tsx" && !adminModuleFiles.has(file));
+    .filter(({ file }) => !file.startsWith("apps/web/app/routes/admin/") && file !== "apps/web/app/routes/admin-login.tsx" && !adminModuleFiles.has(file));
   const manualMeta = nonAdminRoutes
     .filter(({ text }) => {
       const clean = stripComments(text);
@@ -907,7 +939,6 @@ test("public read code never transitively imports paid providers", () => {
   const publicEntries = [
     ...sourceFiles(`${BACKEND}/publication/**/*.ts`),
     ...["v1.ts", "agent.ts", "feeds.ts", "mcp.ts", "static.ts", "media.ts"].map((f) => `apps/api/src/routes/${f}`),
-    "apps/api/src/http/web.ts",
     ...sourceFiles("apps/web/app/**/*.{ts,tsx}"),
   ].filter((f) => graph.has(f));
   const found: string[] = [];

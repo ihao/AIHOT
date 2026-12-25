@@ -9,7 +9,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { recallFacts } from "@aihot/backend/events/recall";
 
 const T = `recall-${tag()}`;
-const title = `${T}模型发布全新版本详细说明`;
+const title = `${T}公链/基础设施全新版本详细说明`;
 after(closeDb);
 
 test("recall preserves 60d window, Case 18 created_at visibility, live-story, membership and latest-analysis evidence", async () => {

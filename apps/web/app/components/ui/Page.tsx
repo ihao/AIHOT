@@ -2,6 +2,31 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from "rea
 import { IconChevronRight } from "../icons";
 import { IntentLink } from "./IntentLink";
 
+/** A module above the page (e.g. the BTC quote) takes space until it scrolls out of view.
+ * Measure the grid, not the sticky column whose height depends on this offset. */
+function useRailStart() {
+  const grid = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = grid.current!;
+    let last = -1;
+    const measure = () => {
+      const top = Math.max(0, Math.ceil(el.getBoundingClientRect().top));
+      if (top === last) return;
+      last = top;
+      el.style.setProperty("--rail-start", top + "px");
+    };
+    const resize = new ResizeObserver(measure);
+    resize.observe(el.parentElement!);
+    window.addEventListener("scroll", measure, { passive: true });
+    measure();
+    return () => {
+      resize.disconnect();
+      window.removeEventListener("scroll", measure);
+    };
+  }, []);
+  return grid;
+}
+
 /**
  * The reading template, one of the site's two page widths (the other is the full-width feeds and
  * boards): a main column and an aside (300px, 340px on wide screens) in a container that fills a 16:9
@@ -10,8 +35,9 @@ import { IntentLink } from "./IntentLink";
  * Below `side` (phones and narrow desktops) the aside follows the main column.
  */
 export function ReadingLayout({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
+  const grid = useRailStart();
   return (
-    <div className="mx-auto grid max-w-[var(--page-max-reading)] gap-8 pb-14 pt-5 lg:pt-0 side:grid-cols-[minmax(0,1fr)_300px] side:gap-10 2xl:grid-cols-[minmax(0,1fr)_340px]">
+    <div ref={grid} className="mx-auto grid max-w-[var(--page-max-reading)] gap-8 pb-14 pt-5 lg:pt-0 side:grid-cols-[minmax(0,1fr)_300px] side:gap-10 2xl:grid-cols-[minmax(0,1fr)_340px]">
       <div className="min-w-0">{children}</div>
       {aside && <ReadingAside>{aside}</ReadingAside>}
     </div>
@@ -23,7 +49,7 @@ export function ReadingLayout({ children, aside }: { children: ReactNode; aside?
 function ReadingAside({ children }: { children: ReactNode }) {
   const [box, overscroll] = useContainedScroll<HTMLElement>();
   return (
-    <aside ref={box} data-scroll-top="" className={`scrollbar-thin min-w-0 space-y-4 side:sticky side:top-5 side:-m-1 side:max-h-[calc(100vh-2.5rem)] side:self-start side:overflow-y-auto side:p-1 ${overscroll}`}>{children}</aside>
+    <aside ref={box} data-scroll-top="" className={`scrollbar-thin min-w-0 space-y-4 side:sticky side:top-5 side:-m-1 side:max-h-[calc(100vh-1.25rem-max(1.25rem,var(--rail-start,0px)))] side:self-start side:overflow-y-auto side:p-1 ${overscroll}`}>{children}</aside>
   );
 }
 
@@ -37,16 +63,17 @@ function ReadingAside({ children }: { children: ReactNode }) {
 export function ArticleLayout({ children, left, right }: { children: ReactNode; left?: ReactNode; right?: ReactNode }) {
   const [leftRail, leftOverscroll] = useContainedScroll<HTMLDivElement>();
   const [rightRail, rightOverscroll] = useContainedScroll<HTMLDivElement>();
+  const grid = useRailStart();
   return (
-    <div className="mx-auto grid max-w-[var(--page-max-reading)] grid-cols-[minmax(0,1fr)] side:grid-cols-[minmax(0,1fr)_240px] side:gap-x-12 2xl:grid-cols-[minmax(200px,1fr)_minmax(0,760px)_minmax(200px,1fr)] 2xl:gap-x-12">
+    <div ref={grid} className="mx-auto grid max-w-[var(--page-max-reading)] grid-cols-[minmax(0,1fr)] side:grid-cols-[minmax(0,1fr)_240px] side:gap-x-12 2xl:grid-cols-[minmax(200px,1fr)_minmax(0,760px)_minmax(200px,1fr)] 2xl:gap-x-12">
       <aside className="hidden 2xl:block">
-        <div ref={leftRail} data-scroll-top="" className={`scrollbar-thin sticky top-6 flex max-h-[calc(100vh-3rem)] max-w-[260px] flex-col space-y-8 overflow-y-auto ${leftOverscroll}`}>{left}</div>
+        <div ref={leftRail} data-scroll-top="" className={`scrollbar-thin sticky top-6 flex max-h-[calc(100vh-1.5rem-max(1.5rem,var(--rail-start,0px)))] max-w-[260px] flex-col space-y-8 overflow-y-auto ${leftOverscroll}`}>{left}</div>
       </aside>
       <div className="min-w-0">
         <div className="mx-auto max-w-[760px]">{children}</div>
       </div>
       <aside className="hidden side:block">
-        <div ref={rightRail} data-scroll-top="" className={`scrollbar-thin sticky top-6 ml-auto flex max-h-[calc(100vh-3rem)] max-w-[260px] flex-col space-y-8 overflow-y-auto ${rightOverscroll}`}>{right}</div>
+        <div ref={rightRail} data-scroll-top="" className={`scrollbar-thin sticky top-6 ml-auto flex max-h-[calc(100vh-1.5rem-max(1.5rem,var(--rail-start,0px)))] max-w-[260px] flex-col space-y-8 overflow-y-auto ${rightOverscroll}`}>{right}</div>
       </aside>
     </div>
   );

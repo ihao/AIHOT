@@ -34,7 +34,7 @@ let web: WebServer;
 let chrome: Browser;
 let safari: Browser;
 before(async () => {
-  [web, chrome, safari] = await Promise.all([startWebServer(api), chromium.launch({ channel: "chromium" }), webkit.launch()]);
+  [web, chrome, safari] = await Promise.all([startWebServer(api), chromium.launch({ chromiumSandbox: true, channel: "chromium" }), webkit.launch()]);
 });
 after(async () => { await chrome?.close(); await safari?.close(); await web?.stop(); });
 

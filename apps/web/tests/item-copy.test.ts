@@ -19,7 +19,7 @@ before(async () => {
       return res.end(markdown);
     }
   }));
-  chrome = await chromium.launch({ channel: "chromium" });
+  chrome = await chromium.launch({ chromiumSandbox: true, channel: "chromium" });
 });
 after(async () => { await chrome?.close(); await web?.stop(); });
 

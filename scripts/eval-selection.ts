@@ -125,7 +125,7 @@ try {
         if (!request) {
           const sharedReceiptIds: number[] = [];
           // Collect both votes once so the threshold sweep evaluates every candidate threshold faithfully.
-          request = runSelectionScores(input, { scoreModel: model, allVotes: true }, (id) => sharedReceiptIds.push(id)).then(
+          request = runSelectionScores(input, { scoreModel: model }, (id) => sharedReceiptIds.push(id)).then(
             (scores) => ({ scores, receiptIds: sharedReceiptIds, error: null }),
             (error: unknown) => ({ scores: null, receiptIds: sharedReceiptIds, error: String(error).slice(0, 200) }),
           );

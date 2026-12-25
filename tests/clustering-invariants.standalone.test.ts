@@ -24,13 +24,17 @@ import {
 } from "@aihot/backend/events/graph";
 import {
   bilingualSim,
-  extractSignature,
+  extractSignature as signatureFor,
   hardConflictCheck,
-  isRollingUrl,
+  isRollingUrl as rollingFor,
   normalizedFactKey,
   safeSliceCodePoints,
   type SignatureInput,
 } from "@aihot/backend/events/signature";
+
+import { GROUPING_PACK } from "./ai-grouping-fixture.ts";
+const extractSignature = (input: SignatureInput, pack: IndustryGroupingPack = GROUPING_PACK) => signatureFor(input, pack);
+const isRollingUrl = (url: string) => rollingFor(url, GROUPING_PACK);
 
 const BASE_TIME = Date.parse("2026-12-01T10:00:00Z");
 const hoursAfter = (h: number) => new Date(BASE_TIME + h * 3_600_000);

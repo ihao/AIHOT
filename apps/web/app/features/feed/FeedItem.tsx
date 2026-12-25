@@ -15,6 +15,7 @@ import { beijingTime } from "@aihot/contracts/time";
 import { MediaThumbs, SourceLine, StarButton, readTone } from "./parts";
 import { GroupButton, GroupSources, showsSources } from "./ReadingGroup";
 import { QuotedLine } from "../item/QuotedPost";
+import { BtcIngestionPrice } from "../market/BtcIngestionPrice";
 import { rememberPreview } from "../item/preview";
 import { Link } from "../../lib/link";
 import { useLocale, useT } from "../../lib/i18n";
@@ -140,6 +141,8 @@ export const FeedItem = memo(function FeedItem({ item, group, developments, filt
           <p className="line-clamp-1 text-ui-label leading-[1.65] text-note lg:line-clamp-none lg:leading-[1.75]">{t(`${ITEM_COPY.reasonLabel}：`, `${ENGLISH?.reasonLabel ?? ITEM_COPY.reasonLabel}: `)}{item.reason}</p>
         </div>
       )}
+
+      <BtcIngestionPrice quote={item.btcAtIngestion} />
 
       {/* Phones: the developments and the duplicate reports open in a sheet. */}
       {folds && <GroupButton group={group} developments={developments} filters={filters} parentId={item.id} />}

@@ -114,7 +114,7 @@ async function report(suffix: string, opts: { title: string; backfill?: string; 
     publishedAt: opts.publishedAt ?? new Date(), backfill: opts.backfill ?? null,
   });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
-            VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${opts.title}, '摘要', 80, false, ${sql.json({ fact: { title: opts.title } })})`;
+            VALUES (${articleId}, 1, 'rule', 'pass', 'infrastructure', ${opts.title}, '摘要', 80, false, ${sql.json({ fact: { title: opts.title } })})`;
   await publishArticle(articleId);
   return articleId;
 }
@@ -282,7 +282,7 @@ test("a discussion post that quotes a post not yet collected joins its story whe
     via: "fetch", publishedAt: new Date(Date.now() - 60_000), xPost: { tweetId, authorName: "Anthropic", handle: "AnthropicAI", text: `Introducing ${TOPIC} Sonnet` },
   });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
-            VALUES (${originalId}, 1, 'rule', 'pass', 'ai-models', ${`Anthropic 发布 ${TOPIC} Sonnet`}, '摘要', 80, false, ${sql.json({ fact: { title: "Sonnet" } })})`;
+            VALUES (${originalId}, 1, 'rule', 'pass', 'infrastructure', ${`Anthropic 发布 ${TOPIC} Sonnet`}, '摘要', 80, false, ${sql.json({ fact: { title: "Sonnet" } })})`;
   const joined = await groupArticle(originalId);
   assert.equal(joined.verdict, "same-fact");
   assert.equal(joined.storyId, first.storyId);
@@ -625,7 +625,7 @@ test("non-editorial sources never insert publications or emit lists/articleChang
     // 4. An eligible public editorial article DOES emit "lists". Because PG NOTIFY is strictly FIFO,
     // waiting for this single sentinel proves none of steps 1–3 emitted any cache notification.
     const edId = await report("emits-lists", { title: `Eligible editorial ${T}`, publishedAt: past });
-    await pollFor(() => scopes.length > 0, `eligible editorial publish (${edId}) emits lists`);
+    await pollFor(() => scopes.includes("lists"), `eligible editorial publish (${edId}) emits lists`);
     assert.deepEqual(scopes, ["lists"], `only the eligible editorial publish should emit a cache notification, got: ${scopes.join(", ")}`);
 
     // 5. Withdrawing a publication-less hot_signal post via editorial_overrides still excludes it from story heat.

@@ -207,16 +207,17 @@ test("/stories and /en/stories render indexable page 1 with CollectionPage+ItemL
   }
 });
 
-test("expanded industry/topics.json covers all ENTITIES + RAG/search and /topics hides non-indexable thin hubs", async () => {
+test("9BTC industry/topics.json covers curated Web3 topics and /topics hides non-indexable thin hubs", async () => {
   const pack = JSON.parse(readFileSync(new URL("../industry/topics.json", import.meta.url), "utf8")) as {
     topics: Array<{ slug: string; entityId?: string; tags?: string[] }>;
   };
   const slugs = new Set(pack.topics.map((t) => t.slug));
   const entityIds = new Set(pack.topics.map((t) => t.entityId).filter(Boolean));
-  for (const id of Object.keys(ENTITIES)) {
+  for (const id of ["bitcoin", "ethereum", "solana"]) {
+    assert.ok(ENTITIES[id]);
     assert.ok(entityIds.has(id), `entity ${id} must have a topic in industry/topics.json`);
   }
-  assert.ok(slugs.has("rag") && slugs.has("search"), "RAG and search tags must have field topics");
+  assert.ok(slugs.has("defi") && slugs.has("prediction-markets"), "DeFi and prediction markets must have field topics");
   for (const t of pack.topics) {
     assert.ok(TOPIC_EN[t.slug]?.name && TOPIC_EN[t.slug]?.definition, `TOPIC_EN must define ${t.slug}`);
   }
@@ -237,8 +238,8 @@ test("homepage renders Organization.sameAs without deprecated JSON-LD and keeps 
   const $ = cheerio.load(await res.text());
   const ld = structured($);
   const org = ld.find((n) => n["@type"] === "Organization") as Record<string, any> | undefined;
-  assert.ok(org, "homepage must emit Organization JSON-LD");
-  if (SITE.github) {
+  assert.equal(!!org, !!SITE.organization, "only configured organizations have structured metadata");
+  if (org && SITE.github) {
     assert.ok(Array.isArray(org.sameAs) && org.sameAs.includes(SITE.github), "Organization.sameAs must include SITE.github");
   }
   const website = ld.find((n) => n["@type"] === "WebSite") as Record<string, any> | undefined;

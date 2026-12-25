@@ -7,12 +7,31 @@ import { publishArticle } from "../publication/publish.ts";
 import { settleNonEditorial } from "./content.ts";
 import { articlePriority, enqueue, ensureQueue, QUEUES, work } from "./queue.ts";
 import { sql } from "../db.ts";
-import { isHistorical, newsCondition } from "../content/materials.ts";
+import { config } from "../config.ts";
+import { FUTURE_TOLERANCE_MS, isHistorical, newsCondition } from "../content/materials.ts";
+
+// Re-evaluate eligibility when the worker actually receives a job. Historical editorial
+// imports are allowed through only to the zero-call archive path in groupArticle.
+function groupingAdmission() {
+  return sql`s.enabled AND (
+    (s.participation_mode = 'editorial' AND (${newsCondition}) IS NOT TRUE)
+    OR ${config.contentMaxAgeHours}::int <= 0
+    OR a.published_at BETWEEN now() - make_interval(hours => ${config.contentMaxAgeHours})
+                           AND now() + make_interval(secs => ${FUTURE_TOLERANCE_MS / 1000})
+  )`;
+}
+
+async function groupingAllowed(id: string) {
+  const [row] = await sql`SELECT 1 FROM articles a JOIN sources s ON s.id = a.source_id
+    WHERE a.id = ${id} AND ${groupingAdmission()}`;
+  return !!row;
+}
 
 export async function registerEventJobs(boss: PgBoss) {
   // Concurrent I/O (embeddings + gray/selection LLM) with a short global commit critical section in group.ts.
   await work(boss, QUEUES.group, { localConcurrency: 4, pollingIntervalSeconds: 1 }, async (data) => {
     const { articleId, signalOnly, regroup } = data;
+    if (!regroup && !await groupingAllowed(articleId)) return { verdict: "skipped" };
     // Legacy discussion jobs still queued on events.group during deploy drain safely.
     if (signalOnly) {
       if (!(await settleNonEditorial(articleId)).group) return { verdict: "skipped" };
@@ -40,6 +59,7 @@ export async function registerEventJobs(boss: PgBoss) {
   // waiting on the 5s/30s timers or delaying editorial report selection.
   await work(boss, QUEUES.groupSignal, { localConcurrency: 10, pollingIntervalSeconds: 1 }, async (data) => {
     const { articleId, regroup } = data;
+    if (!regroup && !await groupingAllowed(articleId)) return { verdict: "skipped" };
     if (!(await settleNonEditorial(articleId)).group) return { verdict: "skipped" };
     return groupSignal(articleId, { regroup, deferRematch: true, embedWaitMs: 5_000, llmWaitMs: 30_000 });
   });
@@ -114,6 +134,11 @@ export async function sweepUngrouped(): Promise<{ enqueued: number; published: n
     const candidates = (exclude: string[], limit: number) => tx<{ id: string; participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
       SELECT a.id, s.participation_mode, a.backfill, a.published_at, a.discovered_at FROM articles a JOIN sources s ON s.id = a.source_id
       WHERE a.grouping_status = 'pending' AND a.created_at < now() - interval '3 minutes'
+        AND ${groupingAdmission()}
+        -- A failed quality gate is terminal for this judgement. An editor or a fresh revision can
+        -- still publish a replacement and resume grouping without retrying a withdrawn row forever.
+        AND NOT EXISTS (SELECT 1 FROM publications p WHERE p.article_id = a.id AND p.visibility = 'withdrawn'
+          AND p.analysis_id = (SELECT n.id FROM analyses n WHERE n.article_id = a.id AND n.input_revision = a.revision ORDER BY n.id DESC LIMIT 1))
         AND (s.participation_mode = 'editorial' AND a.processing_state = 'analyzed' AND EXISTS (
               SELECT 1 FROM analyses an WHERE an.article_id = a.id AND an.input_revision = a.revision AND an.relevance = 'pass')
           OR s.participation_mode = 'hot_signal' AND a.processing_state = 'skipped' AND ${newsCondition})

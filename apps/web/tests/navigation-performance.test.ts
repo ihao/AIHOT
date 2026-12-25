@@ -1,3 +1,4 @@
+import { CATEGORY_LABELS } from "@aihot/contracts/taxonomy";
 // Failure modes, fixed before changing public loaders or prefetch:
 // - returning to a page that was already open still needs the network;
 // - query variants mix content/SEO, or restores lose their anchor;
@@ -22,7 +23,7 @@ import { FIXTURE_AT as at, fakeApi, feedItem, itemDetail, startWebServer, visit,
 const item = feedItem({id:'navigation-fixture',title:'性能检查文章'});
 const detail = itemDetail({id:item.id,title:item.title,originalTitle:'Fixture article'});
 const topic = {
-  slug: "openai", name: "OpenAI", group: "company", groupName: "公司", definition: "Fixture",
+  slug: "ethereum", name: "Ethereum", group: "company", groupName: "公司", definition: "Fixture",
   brand: null, total: 2, poolTotal: 2, recent: 2, indexable: true, latest: null,
 };
 const codeSource='import json\n\nwith open("data.json") as file:\n    data = json.load(file)\n\nfor record in data:\n    print(record["title"])\n';
@@ -42,12 +43,12 @@ let chrome:Browser;
 let safari:Browser;
 const api=fakeApi((url,res,req)=>{
   const p=url.pathname;
-  if(p==='/api/site/track')return;
+  if(p==='/api/site/meta'||p==='/api/site/track'||p==='/api/site/market/btc')return;
   hits.push(req.url!);
   if(p===failing){res.statusCode=503;return {code:'unavailable'};}
-  if(p==='/api/site/search/suggestions')return {topics:[{slug:'openai',name:'OpenAI',group:'company'}],hot:[{rank:1,title:'建议版本 '+suggestionsVersion,to:'/story/fixture'}]};
-  if(p==='/api/site/topics')return {groups:[],topics:[{slug:'openai',name:'OpenAI',group:'company',definition:'Fixture',brand:null,total:0,recent:0,indexable:false,latest:null}]};
-  if (p === "/api/site/topics/openai" || p === "/api/site/en/topics/openai") {
+  if(p==='/api/site/search/suggestions')return {topics:[{slug:'ethereum',name:'Ethereum',group:'company'}],hot:[{rank:1,title:'建议版本 '+suggestionsVersion,to:'/story/fixture'}]};
+  if(p==='/api/site/topics')return {groups:[],topics:[{slug:'ethereum',name:'Ethereum',group:'company',definition:'Fixture',brand:null,total:0,recent:0,indexable:false,latest:null}]};
+  if (p === "/api/site/topics/ethereum" || p === "/api/site/en/topics/ethereum") {
     const page = Number(url.searchParams.get("page"));
     return { topic, modules: {}, items: [item], tagTopics: {}, page, pageCount: 2, pageSize: 1 };
   }
@@ -63,13 +64,13 @@ const api=fakeApi((url,res,req)=>{
     return {filters:{channel:'all',category,tag:null},cards:[{key:shown.id,anchorAt:at,item:shown,group:null}],nextCursor:null,hot:null,dayCounts:{'2026-10-04':1}};
   }
   if(p==='/api/site/pool'||p==='/api/site/en/pool'){
-    if(url.searchParams.get('q')==='OpenAI'){
+    if(url.searchParams.get('q')==='Ethereum'){
       const tab=url.searchParams.get('tab')==='relevance'?'relevance':'time';
       const latest=feedItem({id:'latest',title:'Latest'});
       const first=feedItem({id:'first',title:'First',timelineAt:'2026-09-05T07:00:00Z'});
       const second=feedItem({id:'second',title:'Second',timelineAt:'2026-09-05T06:00:00Z'});
       const items=tab==='relevance'?[first,latest,second]:[latest,first,second];
-      return {filters:{channel:'all',category:null,tag:null,q:'OpenAI',tab},items,page:1,pageCount:1,total:3,todayCount:0,freshness:at};
+      return {filters:{channel:'all',category:null,tag:null,q:'Ethereum',tab},items,page:1,pageCount:1,total:3,todayCount:0,freshness:at};
     }
     const page=Number(url.searchParams.get('page')||1);
     return {filters:{channel:'all',category:null,tag:null,q:null,tab:'time'},items:[{...item,title:'全部第 '+page+' 页'}],page,pageCount:3,total:3,todayCount:1,freshness:at};
@@ -92,7 +93,7 @@ before(async()=>{
   // Started together; whatever started is stopped in after() even when another one failed.
   const started=await Promise.allSettled([
     startWebServer(api).then(w=>{web=w;origin=w.origin;}),
-    chromium.launch({channel:'chromium'}).then(b=>{chrome=b;}),
+    chromium.launch({chromiumSandbox:true,channel:'chromium'}).then(b=>{chrome=b;}),
     webkit.launch().then(b=>{safari=b;}),
   ]);
   for(const result of started)if(result.status==='rejected')throw result.reason;
@@ -106,15 +107,15 @@ test("WebKit can open a topic directly and turn to its archive without reloading
   for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
     const page = await safari.newPage();
     try {
-      const path = prefix + "/topics/openai";
+      const path = prefix + "/topics/ethereum";
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
       page.on("console", message => {
         if (message.type() === "error" && /TypeError|ReferenceError/.test(message.text())) errors.push(message.text());
       });
       await visit(page, origin + path);
-      await expect(page).toHaveTitle(/OpenAI/);
-      await expect(page.getByRole("heading", { level: 1, name: /OpenAI/ })).toBeVisible();
+      await expect(page).toHaveTitle(/Ethereum/);
+      await expect(page.getByRole("heading", { level: 1, name: /Ethereum/ })).toBeVisible();
       const archive = page.locator(`main a[href="${path}/page/2"]`).first();
       const navigation = page.waitForResponse(response => new URL(response.url()).pathname === path + "/page/2.data");
       await archive.click();
@@ -143,15 +144,15 @@ test('SSR list and visited query variants return offline without another read',a
     await expect(page.getByRole('link',{name:'性能检查文章',exact:true})).toBeVisible({timeout:1500});
     await context.setOffline(false);
     await page.getByRole('button',{name:/^筛选/}).click();
-    await page.getByRole('link',{name:'模型',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-models',exact:true})).toBeVisible();
+    await page.getByRole('link',{name:CATEGORY_LABELS.infrastructure,exact:true}).click();
+    await expect(page.getByRole('link',{name:'分类 infrastructure',exact:true})).toBeVisible();
     await page.getByRole('button',{name:/^筛选/}).click();
-    await page.getByRole('link',{name:'产品',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-products',exact:true})).toBeVisible();
+    await page.getByRole('link',{name:CATEGORY_LABELS.defi,exact:true}).click();
+    await expect(page.getByRole('link',{name:'分类 defi',exact:true})).toBeVisible();
     await context.setOffline(true);
     await page.goBack();
-    await expect(page.getByRole('link',{name:'分类 ai-models',exact:true})).toBeVisible({timeout:1500});
-    await expect(page.locator('link[rel=canonical]')).toHaveAttribute('href',origin+'/?category=ai-models');
+    await expect(page.getByRole('link',{name:'分类 infrastructure',exact:true})).toBeVisible({timeout:1500});
+    await expect(page.locator('link[rel=canonical]')).toHaveAttribute('href',origin+'/?category=infrastructure');
   }finally{await context.close();}
 });
 
@@ -183,11 +184,11 @@ test('hover downloads nothing, a press fetches article data once for its click, 
 test('readers can open an article from a homepage with a double slash and return to their filter', async () => {
   const context = await chrome.newContext();
   const page = await context.newPage();
-  const home = origin + '//?category=ai-models';
+  const home = origin + '//?category=infrastructure';
   try {
     await visit(page, home);
     await expect(page).toHaveURL(home);
-    const link = page.getByRole('link', { name: '分类 ai-models', exact: true });
+    const link = page.getByRole('link', { name: '分类 infrastructure', exact: true });
     await link.hover();
     await page.mouse.down();
     await expect(link).toBeVisible();
@@ -241,7 +242,7 @@ test('search sorting keeps each report exactly once when relevance splits a day'
   const page=await chrome.newPage();
   try{
     for(const base of ENGLISH?['/all','/en/all']:['/all']){
-      await visit(page,origin+base+'?q=OpenAI');
+      await visit(page,origin+base+'?q=Ethereum');
       const titles=page.locator('main article h3');
       await expect(titles).toHaveText(['Latest','First','Second']);
       await page.getByRole('link',{name:/^(按相关度|Most relevant)/}).click();
@@ -262,17 +263,17 @@ test('a press on a selected link preserves visited data and the next revisit sta
   page.on('request',request=>{if(request.url().includes('.data'))requests.push(request.url());});
   try{
     await visit(page,origin+'/');
-    await page.getByRole('link',{name:'模型',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-models',exact:true})).toBeVisible();
-    await page.getByRole('link',{name:'模型',exact:true}).dispatchEvent('pointerdown',{button:0,pointerType:'mouse',isPrimary:true});
+    await page.getByRole('link',{name:'公链与基础设施',exact:true}).click();
+    await expect(page.getByRole('link',{name:'分类 infrastructure',exact:true})).toBeVisible();
+    await page.getByRole('link',{name:'公链与基础设施',exact:true}).dispatchEvent('pointerdown',{button:0,pointerType:'mouse',isPrimary:true});
     await page.clock.runFor(150);
-    await page.getByRole('link',{name:'产品',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-products',exact:true})).toBeVisible();
-    await page.getByRole('link',{name:'产品',exact:true}).dispatchEvent('pointerdown',{button:0,pointerType:'mouse',isPrimary:true});
+    await page.getByRole('link',{name:'DeFi',exact:true}).click();
+    await expect(page.getByRole('link',{name:'分类 defi',exact:true})).toBeVisible();
+    await page.getByRole('link',{name:'DeFi',exact:true}).dispatchEvent('pointerdown',{button:0,pointerType:'mouse',isPrimary:true});
     await page.clock.runFor(150);
     const before=requests.length;
-    await page.getByRole('link',{name:'模型',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-models',exact:true})).toBeVisible();
+    await page.getByRole('link',{name:CATEGORY_LABELS.infrastructure,exact:true}).click();
+    await expect(page.getByRole('link',{name:'分类 infrastructure',exact:true})).toBeVisible();
     assert.deepEqual(requests.slice(before),[],'neither prefetch nor navigation may evict and reload a still-valid visited page');
   }finally{await context.close();}
 });

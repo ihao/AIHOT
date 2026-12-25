@@ -1,3 +1,5 @@
+import { GROUPING_PACK } from "@aihot/industry/taxonomy";
+import { PAID_FEATURES } from "@aihot/site";
 import { pollFor } from "./poll.ts";
 // Event grouping invariants: an editor's decision made while the model is deciding stands; a
 // revision keeps its membership without asking the model; an explicit regroup drops the automatic
@@ -104,7 +106,7 @@ async function report(suffix: string, title = FACT_TITLE, summary = "摘要", pu
     sourceId, url: `https://example.com/events-${T}-${suffix}`, title: rawTitle ?? (title === FACT_TITLE ? `Model launch ${T} ${suffix}` : title), bodyText: "A new model.", bodyStatus: "ok", via: "fetch", publishedAt,
   });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
-            VALUES (${articleId}, 1, 'rule', 'pass', 'ai-models', ${title}, ${summary}, 80, false, ${sql.json({ fact: { title, subject: "测试", action: "发布", object: "模型" } })})`;
+            VALUES (${articleId}, 1, 'rule', 'pass', 'infrastructure', ${title}, ${summary}, 80, false, ${sql.json({ fact: { title, subject: "测试", action: "发布", object: "模型" } })})`;
   await publishArticle(articleId);
   return articleId;
 }
@@ -114,6 +116,8 @@ async function setScope(articleId: string, scope: "single" | "composite", fact: 
 }
 
 before(async () => {
+  // Exercise optional independent-echo comparisons using only this file’s mock provider.
+  PAID_FEATURES.readerCardComparison = true;
   await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at) VALUES (${SOURCE}, 'Test events', 'rss', 'T1', 'editorial', '2100-01-01')`;
   const [story] = await sql<{ id: number }[]>`INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${FACT_TITLE}, now(), now()) RETURNING id`;
   storyId = story!.id;
@@ -125,7 +129,7 @@ before(async () => {
             VALUES (${storyId}, ${first}, ${`source:${SOURCE}`}, ${SOURCE}, 'editorial', now() - interval '1 minute')`;
   await ageRoot(first, 80);
 });
-after(async () => {
+after(async () => { PAID_FEATURES.readerCardComparison = false;
   await provider.close();
   await embeddings.close();
   await stopBoss();
@@ -1260,22 +1264,25 @@ test("GRAY_FACT LLM-approved DIFF_OCC (teaser vs launch) still merges into same-
   }
 });
 
-test("an account name that states its owner's product team sets neither their post nor the launch it joins apart", async () => {
+test("an account name that states its owner's product team sets neither their post nor the launch it joins apart", async (t) => {
+  // Simulate two distinct product surfaces without teaching the site's vocabulary a fixture.
+  const previous = GROUPING_PACK.hostSurfaces;
+  GROUPING_PACK.hostSurfaces = [/uniswap wallet/i, /uniswap exchange/i];
+  t.after(() => { GROUPING_PACK.hostSurfaces = previous; });
   hold = gate();
   hold.open();
   const employee = `test-events-employee-${T}`;
   await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at)
-            VALUES (${employee}, 'X：测试员（OpenAI，Codex） (@tester)', 'x_search', 'T2', 'editorial', '2100-01-01')`;
-  const details = "OpenAI 正式发布 GPT-9.1，主打更快的推理和更长的上下文，定价与上一代持平，今日起向付费用户开放。";
+            VALUES (${employee}, 'X：测试员（Uniswap Wallet） (@tester)', 'x_search', 'T2', 'editorial', '2100-01-01')`;
+  const details = "Uniswap Exchange 正式发布 Router v9.1.0，主打更快的路由查询和更优的跨池报价，费率与上一代持平，今日起向所有用户开放。";
   const asked = provider.hits();
-  const launch = await groupArticle(await report("team-launch", "OpenAI 发布旗舰模型 GPT-9.1，推理速度提升一倍", details));
-  const theirs = await groupArticle(await report("team-employee", "OpenAI 发布旗舰模型 GPT-9.1，推理速度翻倍", details, new Date(), employee));
+  const launch = await groupArticle(await report("team-launch", "Uniswap Exchange 发布 Router v9.1.0，路由速度提升一倍", details));
+  const theirs = await groupArticle(await report("team-employee", "Uniswap Exchange 发布 Router v9.1.0，路由速度翻倍", details, new Date(), employee));
   assert.deepEqual([theirs.verdict, theirs.factId], ["same-fact", launch.factId]);
 
-  // The launch's members are read back from the database, sources included, before the next report arrives. That report is
-  // similar enough to join, though not enough (0.886) for the model to be asked about one that seems to be other news.
+  // The next report reads the sources of existing members back from the database.
   activeEditorialIndex.clear();
-  const next = await groupArticle(await report("team-next", "OpenAI 发布旗舰模型 GPT-9.1，付费用户今日可用", details.replace("定价与上一代持平，", "")));
+  const next = await groupArticle(await report("team-next", "Uniswap Exchange 发布 Router v9.1.0，今日上线", details.replace("费率与上一代持平，", "")));
   assert.deepEqual([next.verdict, next.factId], ["same-fact", launch.factId]);
   assert.equal(provider.hits(), asked, "no report of the launch needs the model to join it");
 });

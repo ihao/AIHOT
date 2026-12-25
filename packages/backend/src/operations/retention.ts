@@ -1,3 +1,4 @@
+import { RETENTION } from "@aihot/site";
 // Daily housekeeping: expired leases, old run history, events the hub took, feedback screenshots left behind,
 // derived caches, aged-out recall vectors, expired hot_signal raw payloads, and raw provider payloads on
 // settled receipts past their review window (keeping every receipt row, logical key, request summary, usage
@@ -107,7 +108,7 @@ export async function pruneDerivedCache(
   return removed;
 }
 
-export async function dailyRetention(now = new Date()) {
+export async function pruneOperationalData(now: Date) {
   // The modules' periods first (their aggregates before their deletions, as the engine's).
   const modules: Record<string, unknown> = {};
   for (const m of serverModules()) if (m.retention) Object.assign(modules, await m.retention(now));
@@ -147,11 +148,11 @@ export async function dailyRetention(now = new Date()) {
     { maxAgeMs: derivedCacheMs, maxBytes: DERIVED_CACHE_MAX_BYTES, now: now.getTime() },
   );
   const prunedMediaRevocations = await pruneExpiredMediaRevocations(now);
-  const prunedReceiptPayloads = await pruneCompletedReceiptResponses(
+  const prunedReceiptPayloads = !RETENTION.compactEvidence ? 0 : await pruneCompletedReceiptResponses(
     new Date(now.getTime() - RECEIPT_PAYLOAD_DAYS * DAY_MS),
     { collectionBefore: new Date(now.getTime() - RECEIPT_COLLECTION_PAYLOAD_DAYS * DAY_MS) },
   );
-  const prunedHotSignalPayloads = await pruneExpiredHotSignalPayloads(new Date(now.getTime() - HOT_SIGNAL_PAYLOAD_DAYS * DAY_MS));
+  const prunedHotSignalPayloads = !RETENTION.compactEvidence ? 0 : await pruneExpiredHotSignalPayloads(new Date(now.getTime() - HOT_SIGNAL_PAYLOAD_DAYS * DAY_MS));
   // Keep 65 days of editorial article vectors (60d active/reading window + 5d buffer) and prune any legacy kind='fact' rows.
   const prunedEmbeddings = await pruneExpiredEmbeddings({
     candidateBefore: new Date(now.getTime() - (RECALL_DAYS + 5) * DAY_MS),

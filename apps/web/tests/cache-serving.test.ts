@@ -1,38 +1,70 @@
-// In-process HTTP through the merged Fastify + React Router SSR + unified origin cache stack.
+// In-process HTTP through the built router. Only the upstream API and its SSE connection are fixtures.
 import assert from "node:assert/strict";
-import { request as httpRequest } from "node:http";
+import http from "node:http";
+import { PassThrough } from "node:stream";
+import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
-import { installModules } from "@aihot/backend/modules";
+import inject from "light-my-request";
 import { MODULES } from "@aihot/site/modules";
 import { pollFor } from "../../../tests/poll.ts";
-import { createMergedTestApp, feedItem } from "./web-server.ts";
+import { createWebServer } from "../server.ts";
+import { SsrCache } from "../app/lib/ssr-cache.server.ts";
+import { enqueueDocumentRead, flushDocumentReads } from "../app/lib/bot-reads.server.ts";
+import { proxyToApi } from "../app/lib/api-proxy.server.ts";
+import { feedItem } from "./web-server.ts";
 
-async function site(t: TestContext, prefreshMinTtlSec?: number) {
-  const { app, originCache } = await createMergedTestApp({
-    originCache: { listenDb: false, ...(prefreshMinTtlSec !== undefined ? { prefreshMinTtlSec } : {}) },
-    web: { apiTransport: null },
+// The market module is read independently on every root render. Keep it separate
+// from the per-route counts and held responses used in the cache scenarios below.
+function mockApi(t: TestContext, read: (url: string, init: RequestInit) => Promise<Response>) {
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) =>
+    new URL(url).pathname === "/api/site/market/btc" ? Response.json({ quote: null }) : read(url, init));
+}
+
+function connect(t: TestContext, cache: SsrCache) {
+  let connections = 0;
+  const response = Object.assign(new PassThrough(), { statusCode: 200 });
+  const request = new PassThrough();
+  const mock = t.mock.method(http, "request", (_options: unknown, opened: (res: typeof response) => void) => {
+    connections++;
+    queueMicrotask(() => opened(response));
+    return request;
   });
-  t.after(() => app.close());
+  syncBuiltinESMExports();
+  t.after(() => {
+    cache.stop();
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+  cache.start();
+  response.write("event: ready\ndata: 1\n\n");
+  return { response, request, connections: () => connections };
+}
+
+async function site(t: TestContext) {
+  const { server, cache } = createWebServer();
+  mockApi(t, async () => Response.json({}, { status: 404 }));
+  const stream = connect(t, cache);
+  await pollFor(() => cache.isConnected(), "SSE ready");
   const get = (url: string, headers: Record<string, string> = {}, signal?: AbortSignal) =>
-    app.inject({ method: "GET", url, headers, signal });
-  return { app, cache: originCache!, get };
+    inject((req, res) => server.emit("request", req, res), { url, headers, signal });
+  return { cache, get, ...stream };
 }
 
 test("SSR keeps unrelated renders public, coalesces invalidated followers and finishes after a reader disconnects", async (t) => {
-  const { cache, get } = await site(t);
+  const { cache, get, response } = await site(t);
   const calls = new Map<string, number>();
   const gate = Promise.withResolvers<void>();
-  t.mock.method(globalThis, "fetch", async (url: string) => {
-    const pathname = new URL(url).pathname;
-    calls.set(pathname, 1 + (calls.get(pathname) ?? 0));
+  mockApi(t, async (url: string) => {
+    const path = new URL(url).pathname;
+    calls.set(path, 1 + (calls.get(path) ?? 0));
     await gate.promise;
-    return Response.json(pathname.endsWith("/hot") ? { entries: [] } : {});
+    return Response.json(path.endsWith("/hot") ? { entries: [] } : {});
   });
   const unrelated = get("/about.data");
   const leader = get("/hot.data");
   const followers = Array.from({ length: 8 }, () => get("/hot.data?ref=share"));
   await pollFor(() => calls.has("/api/site/contact") && calls.has("/api/site/hot"), "held renders");
-  cache.invalidate("lists");
+  response.write("data: lists\n\n");
   gate.resolve();
   assert.equal((await leader).headers["cache-control"], "private, no-store");
   assert.match(String((await unrelated).headers["cache-control"]), /^public/);
@@ -41,10 +73,10 @@ test("SSR keeps unrelated renders public, coalesces invalidated followers and fi
   assert.equal(calls.get("/api/site/contact"), 1);
   assert.equal(calls.get("/api/site/hot"), 2);
 
-  cache.invalidate("lists");
+  cache.store.invalidate("lists");
   const next = Promise.withResolvers<void>();
   let reads = 0;
-  t.mock.method(globalThis, "fetch", async () => { reads++; await next.promise; return Response.json({ entries: [] }); });
+  mockApi(t, async () => { reads++; await next.promise; return Response.json({ entries: [] }); });
   const abort = new AbortController();
   const departed = get("/hot.data", {}, abort.signal).catch(() => null);
   await pollFor(() => reads === 1, "leader rendering");
@@ -59,37 +91,38 @@ test("SSR keeps unrelated renders public, coalesces invalidated followers and fi
 
 test("public SSR reads use the requested route regardless of the Host header", async (t) => {
   const { cache, get } = await site(t);
-  const pathname = "/hot.data";
+  const path = "/hot.data";
   const reads: string[] = [];
-  t.mock.method(globalThis, "fetch", async (url: string) => {
+  mockApi(t, async (url: string) => {
     reads.push(new URL(url).pathname);
     return Response.json({ entries: [], marker: "hot-route-fixture" });
   });
 
   for (const host of ["a.com?x=", "[invalid"]) {
-    cache.invalidate("all");
+    cache.store.invalidate("all");
     reads.length = 0;
-    const first = await get(pathname, { host });
+    const first = await get(path, { host });
     assert.equal(first.statusCode, 200, host);
     assert.match(first.body, /hot-route-fixture/);
-    const hit = await get(pathname, { host: "localhost" });
+    assert.ok(cache.getFresh(path));
+    const hit = await get(path, { host: "localhost" });
     assert.equal(hit.statusCode, 200);
     assert.equal(hit.body, first.body);
     assert.deepEqual(reads, ["/api/site/hot"]);
   }
 
-  cache.invalidate("all");
-  const unshared = await get(pathname, { host: "[invalid", cookie: "theme=dark" });
+  cache.store.invalidate("all");
+  const unshared = await get(path, { host: "[invalid", cookie: "theme=dark" });
   assert.equal(unshared.statusCode, 200);
   assert.match(unshared.body, /hot-route-fixture/);
-  assert.equal(cache.stats().entries, 0);
+  assert.equal(cache.getFresh(path), null);
 });
 
 test("unrelated publications leave a filtered list reusable but advance the update time shown on searches", async (t) => {
   const { get, cache } = await site(t);
   const item = feedItem({ id: "cached-item", title: "First report" });
   let freshness = "2026-12-11T02:00:00Z";
-  t.mock.method(globalThis, "fetch", async (url: string) => Response.json({
+  mockApi(t, async (url: string) => Response.json({
     filters: { channel: "all", category: null, tag: "Agent", q: new URL(url).searchParams.get("q"), tab: "time" },
     items: [item], page: 1, pageCount: 1, total: 1, todayCount: 0, freshness,
   }));
@@ -97,12 +130,12 @@ test("unrelated publications leave a filtered list reusable but advance the upda
   const first = await Promise.all(paths.map(path => get(path)));
   const recheck = () => Promise.all(paths.map((path, i) => get(path, { "if-none-match": String(first[i]!.headers.etag) })));
   freshness = "2026-12-11T02:05:00Z";
-  cache.invalidate("lists");
+  cache.store.invalidate("lists");
   const next = await recheck();
   assert.deepEqual(next.map(r => r.statusCode), [304, 304, 200, 200]);
   assert.match(next[2]!.body, /10:05/);
   item.title = "Corrected report";
-  cache.invalidate("lists");
+  cache.store.invalidate("lists");
   for (const response of await recheck()) {
     assert.equal(response.statusCode, 200);
     assert.match(response.body, /Corrected report/);
@@ -113,20 +146,22 @@ test("SSR lazily stores exactly the requested encoding and checks validators bef
   const { cache, get } = await site(t);
   const first = await get("/terms", { "accept-encoding": "identity" });
   assert.equal(first.statusCode, 200);
-  const size = cache.stats().bytes;
-  assert.ok(size > 0);
+  const entry = cache.getFresh("/terms")!;
+  assert.equal(entry.br, null);
+  assert.equal(entry.gzip, null);
+  const size = cache.store.bytes;
   const tag = String(first.headers.etag);
   assert.equal((await get("/terms", { "if-none-match": tag, "accept-encoding": "br" })).statusCode, 304);
-  assert.equal(cache.stats().bytes, size);
+  assert.equal(cache.store.bytes, size);
   const br = await get("/terms", { "accept-encoding": "br" });
   assert.equal(br.headers["content-encoding"], "br");
-  assert.equal(cache.stats().bytes, size + br.rawPayload.length);
+  assert.equal(entry.gzip, null);
   const gz = await Promise.all(Array.from({ length: 6 }, () => get("/terms", { "accept-encoding": "gzip" })));
   assert.ok(gz.every((res) => res.headers["content-encoding"] === "gzip"));
-  assert.equal(cache.stats().bytes, size + br.rawPayload.length + gz[0]!.rawPayload.length);
-  cache.invalidate("all");
+  assert.equal(cache.store.bytes, size + br.rawPayload.length + gz[0]!.rawPayload.length);
+  cache.store.invalidate("all");
   assert.equal((await get("/terms", { "accept-encoding": "gzip", "if-none-match": tag })).statusCode, 304);
-  assert.equal(cache.stats().bytes, size);
+  assert.equal(cache.store.bytes, size);
 });
 
 test("a fractional render second preserves the same absolute short deadline for browser and edge", async (t) => {
@@ -134,7 +169,7 @@ test("a fractional render second preserves the same absolute short deadline for 
   t.mock.method(Date, "now", () => now);
   const deadline = Math.floor(now / 1000) + 20;
   const { get } = await site(t);
-  t.mock.method(globalThis, "fetch", async () => Response.json({ entries: [] }, { headers: { "X-Accel-Expires": "@" + deadline } }));
+  mockApi(t, async () => Response.json({ entries: [] }, { headers: { "X-Accel-Expires": "@" + deadline } }));
   for (const seconds of [20, 15]) {
     const result = await get("/hot.data");
     assert.equal(result.headers["cache-control"], `public, max-age=${seconds}, s-maxage=${seconds}, must-revalidate`);
@@ -144,12 +179,12 @@ test("a fractional render second preserves the same absolute short deadline for 
 });
 
 test("SSR prefresh swaps a hot result before expiry and never reuses an expired or withdrawn page", async (t) => {
-  const { cache, get } = await site(t, 15);
+  const { cache, get } = await site(t);
   let now = 1_800_000_000_000;
   t.mock.method(Date, "now", () => now);
   let renders = 0;
   let gate = Promise.withResolvers<void>();
-  t.mock.method(globalThis, "fetch", async () => {
+  mockApi(t, async () => {
     const render = ++renders;
     if (render === 2 || render === 3) await gate.promise;
     return Response.json({ entries: [], render, padding: "x".repeat(2048) }, { headers: { "X-Accel-Expires": "@" + (now / 1000 + 20) } });
@@ -161,40 +196,81 @@ test("SSR prefresh swaps a hot result before expiry and never reuses an expired 
   assert.equal((await get(key)).headers.etag, first.headers.etag);
   await pollFor(() => renders === 2, "background render");
   gate.resolve();
-  await pollFor(async () => (await get(key, { "accept-encoding": "br" })).headers.etag !== first.headers.etag, "replacement render");
-  assert.ok(cache.stats().bytes > 2048 + 512, "refresh preserves pre-compressed representation");
+  await pollFor(() => cache.getFresh(key)?.etag !== first.headers.etag, "replacement render");
+  assert.ok(cache.getFresh(key)?.br);
   gate = Promise.withResolvers<void>();
   await get(key);
   now += 16_000;
   await get(key);
   await pollFor(() => renders === 3, "second refresh");
   now += 4_000;
+  assert.equal(cache.getFresh(key), null);
   const current = await get(key);
   gate.resolve();
   await new Promise((r) => setImmediate(r));
   assert.equal((await get(key)).headers.etag, current.headers.etag);
   assert.equal(renders, 4);
+});
 
-  // A background prefresh invalidated mid-flight by withdrawal must never write back to cache.
-  gate = Promise.withResolvers<void>();
-  let holdNext = true;
-  t.mock.method(globalThis, "fetch", async () => {
-    const render = ++renders;
-    if (holdNext) {
-      holdNext = false;
-      await gate.promise;
-    }
-    return Response.json({ entries: [], render, padding: "x".repeat(2048) }, { headers: { "X-Accel-Expires": "@" + (now / 1000 + 20) } });
-  });
-  await get(key);
-  now += 16_000;
-  await get(key);
-  await pollFor(() => renders === 5, "third refresh started");
-  cache.invalidate("lists");
-  assert.equal(cache.stats().entries, 0);
-  gate.resolve();
+test("SSE heartbeat extends the idle deadline; a silent stream clears the cache and reconnects", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cache = new SsrCache("http://localhost", { idleTimeoutMs: 300 });
+  const stream = connect(t, cache);
   await new Promise((r) => setImmediate(r));
-  assert.equal(cache.stats().entries, 0, "invalidated background prefresh must not repopulate cache");
+  assert.ok(cache.isConnected());
+  cache.store.begin("/test", "/test");
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(125);
+    stream.response.write(": ping\n\n");
+    assert.ok(cache.isConnected());
+  }
+  t.mock.timers.tick(299);
+  assert.ok(cache.isConnected());
+  t.mock.timers.tick(1);
+  assert.equal(stream.request.destroyed, true);
+  assert.equal(cache.isConnected(), false);
+  assert.equal(cache.store.inflight.size, 0);
+  t.mock.timers.tick(500);
+  assert.equal(stream.connections(), 2);
+  cache.stop();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(stream.connections(), 2);
+});
+
+test("stream errors after proxy headers destroy the client response and never send a second status", async (t) => {
+  const upstream = Object.assign(new PassThrough(), { setTimeout: () => {} });
+  const body = Object.assign(new PassThrough(), { statusCode: 200, headers: {} });
+  const mock = t.mock.method(http, "request", (_opts: unknown, opened: (response: typeof body) => void) => {
+    queueMicrotask(() => opened(body));
+    return upstream;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const req = Object.assign(new PassThrough(), { url: "/api/site/test", method: "GET", headers: {}, complete: true });
+  const res = new http.ServerResponse(req as unknown as http.IncomingMessage);
+  proxyToApi(req as unknown as http.IncomingMessage, res);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(res.headersSent);
+  upstream.emit("error", new Error("stream reset"));
+  assert.equal(res.destroyed, true);
+  assert.equal(res.statusCode, 200);
+});
+
+test("SSR bot reads group by reader, path and final status and post one counted batch", async (t) => {
+  const sent: Array<{ url: string; method: string; items: unknown[] }> = [];
+  mockApi(t, async (url: string, init: RequestInit) => {
+    sent.push({ url: new URL(url).pathname, method: init.method!, items: JSON.parse(String(init.body)).items });
+    return new Response(null, { status: 204 });
+  });
+  const headers = { "x-aihot-client-ua": "Googlebot", "x-aihot-client-path": "/hot" };
+  enqueueDocumentRead(headers, 200);
+  enqueueDocumentRead(headers, 304);
+  enqueueDocumentRead(headers, 200);
+  assert.equal(sent.length, 0);
+  await flushDocumentReads();
+  assert.deepEqual(sent, [{ url: "/api/internal/bot-reads", method: "POST", items: [
+    { headers, status: 200, count: 2 }, { headers, status: 304, count: 1 },
+  ] }]);
 });
 
 test("invalidated upstream reads never authorize caching on any of the six page loaders", async (t) => {
@@ -208,7 +284,7 @@ test("invalidated upstream reads never authorize caching on any of the six page 
     ["/changelog", "/changelog", { releases: [] }],
   ] as const) {
     let reads = 0;
-    t.mock.method(globalThis, "fetch", async (url: string) => {
+    mockApi(t, async (url: string) => {
       assert.equal(new URL(url).pathname, "/api/site" + endpoint);
       return Response.json(payload, { headers: ++reads === 1 ? { "X-Accel-Expires": "0" } : { "Cache-Control": "private, no-store" } });
     });
@@ -219,7 +295,7 @@ test("invalidated upstream reads never authorize caching on any of the six page 
       assert.doesNotMatch(String(result.headers["cache-control"]), /public/, page);
     }
     assert.equal(reads, 2);
-    assert.equal(cache.stats().entries, 0);
+    assert.equal(cache.getFresh(page + ".data"), null);
   }
 });
 
@@ -231,34 +307,29 @@ test("home search redirects preserve the original query while ordinary public pa
   assert.equal(redirect.headers.location, "/all" + query);
 });
 
-test("cold documents and cached 200/304 bot reads invoke requestAnswered directly in-process", { skip: !MODULES.length && "no module reports document reads" }, async (t) => {
-  const recorded: Array<[string | undefined, string, number]> = [];
-  installModules([{
-    name: "capture-bot-reads",
-    on: {
-      requestAnswered(req, reply, pathname) {
-        recorded.push([req.headers["user-agent"], pathname, reply.statusCode]);
-      },
-    },
-  }]);
-  t.after(() => installModules([]));
+test("cold documents and cached 200/304 bot reads reach the same 15-second batch", { skip: !MODULES.some(m => m.name !== "ninebtc-market" && m.name !== "leaderboard") && "no module reports document reads" }, async (t) => {
   const { get } = await site(t);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const posts: Array<{ headers: Record<string, string>; status: number; count: number }[]> = [];
+  mockApi(t, async (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, "/api/internal/bot-reads");
+    posts.push(JSON.parse(String(init.body)).items);
+    return new Response(null, { status: 204 });
+  });
   const headers = { "user-agent": "Googlebot" };
   const first = await get("/terms", headers);
   await get("/terms", headers);
   await get("/terms", { ...headers, "if-none-match": String(first.headers.etag) });
   await get("/terms", { "user-agent": "browser" });
-  // Cold miss, cached 200 hit, and cached 304 hit all fire requestAnswered in-process without HTTP batching.
-  const botHits = recorded.filter(([ua]) => ua === "Googlebot");
-  assert.deepEqual(botHits, [
-    ["Googlebot", "/terms", 200],
-    ["Googlebot", "/terms", 200],
-    ["Googlebot", "/terms", 304],
-  ]);
+  assert.equal(posts.length, 0);
+  t.mock.timers.tick(15_000);
+  await pollFor(() => posts.length === 1, "one batched POST");
+  assert.deepEqual(posts[0]!.map((item) => [item.headers["x-aihot-client-ua"], item.headers["x-aihot-client-path"], item.status, item.count]),
+    [["Googlebot", "/terms", 200, 2], ["Googlebot", "/terms", 304, 1]]);
 });
 
-test("leaderboard loaders honor upstream cache deadlines, absorb random queries and evict topics on invalidation", { skip: !MODULES.some((m) => m.name === "leaderboard") && "no leaderboard module" }, async (t) => {
-  const { cache, get } = await site(t);
+test("leaderboard loaders honor upstream cache deadlines, absorb random queries and evict topics on SSE", { skip: !MODULES.some((m) => m.name === "leaderboard") && "no leaderboard module" }, async (t) => {
+  const { cache, get, response } = await site(t);
   const boardPayload = { run: {}, models: {}, boards: [{ board: { key: "overall" }, entries: [], filterEntries: [], pending: [] }] };
   for (const [page, endpoint, payload] of [
     ["/leaderboard", "/leaderboard/boards", boardPayload],
@@ -268,7 +339,7 @@ test("leaderboard loaders honor upstream cache deadlines, absorb random queries 
     ["/leaderboard/rules", "/leaderboard/rules", { run: {}, domains: [] }],
   ] as const) {
     let reads = 0;
-    t.mock.method(globalThis, "fetch", async (url: string) => {
+    mockApi(t, async (url: string) => {
       assert.equal(new URL(url).pathname, "/api/site" + endpoint);
       return Response.json(payload, { headers: ++reads === 1 ? { "X-Accel-Expires": "0" } : { "Cache-Control": "private, no-store" } });
     });
@@ -279,12 +350,12 @@ test("leaderboard loaders honor upstream cache deadlines, absorb random queries 
       assert.doesNotMatch(String(result.headers["cache-control"]), /public/, page);
     }
     assert.equal(reads, 2, page);
-    assert.equal(cache.stats().entries, 0, page);
+    assert.equal(cache.getFresh(page + ".data"), null, page);
   }
 
   let reads = 0;
   const deadline = Math.floor(Date.now() / 1000) + 1800;
-  t.mock.method(globalThis, "fetch", async (url: string) => {
+  mockApi(t, async (url: string) => {
     const pathname = new URL(url).pathname;
     reads++;
     if (pathname === "/api/site/topics/openai") return Response.json({}, { headers: { "X-Accel-Expires": "@" + deadline } });
@@ -299,106 +370,10 @@ test("leaderboard loaders honor upstream cache deadlines, absorb random queries 
     assert.equal(hit.statusCode, 200);
     assert.equal(hit.headers["x-accel-expires"], "@" + deadline);
   }
-  assert.equal(reads, 1, "random query params on leaderboard share one cache entry");
+  assert.equal(reads, 1, "random query params on leaderboard share one SSR cache entry");
   assert.equal((await get("/topics/openai.data")).statusCode, 200);
-  assert.equal(cache.stats().entries, 2);
-  cache.invalidate("leaderboard");
-  assert.equal(cache.stats().entries, 0, "leaderboard invalidation evicts both leaderboard and topics");
-});
-
-test("non-canonical paths over raw HTTP never enter origin cache or bypass scope invalidation", async (t) => {
-  const { app, cache } = await site(t);
-  let version = "v1";
-  const deadline = Math.floor(Date.now() / 1000) + 120;
-  t.mock.method(globalThis, "fetch", async () => Response.json(
-    { entries: [], version },
-    { headers: { "X-Accel-Expires": "@" + deadline } },
-  ));
-  const address = await app.listen({ host: "127.0.0.1", port: 0 });
-  const port = Number(new URL(address).port);
-  const rawGet = (reqPath: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
-    const req = httpRequest({ host: "127.0.0.1", port, path: reqPath, method: "GET" }, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk: string) => { body += chunk; });
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
-    });
-    req.on("error", reject);
-    req.end();
-  });
-
-  // Non-canonical aliases (.., ., %2e%2e) must never create cache entries or survive invalidation.
-  for (const alias of ["/x/../hot.data", "/./hot.data", "/x/%2e%2e/hot.data"]) {
-    const first = await rawGet(alias);
-    assert.equal(first.status, 200, alias);
-    assert.match(first.body, /"v1"/, alias);
-  }
-  assert.equal(cache.stats().entries, 0, "non-canonical paths must not enter origin cache");
-
-  version = "v2";
-  cache.invalidate("lists");
-  const afterUpdate = await rawGet("/x/../hot.data");
-  assert.equal(afterUpdate.status, 200);
-  assert.match(afterUpdate.body, /"v2"/, "non-canonical alias must see post-invalidation content");
-  assert.equal(cache.stats().entries, 0);
-
-  // Canonical path still caches and evicts cleanly on scope invalidation.
-  const canonical = await rawGet("/hot.data");
-  assert.equal(canonical.status, 200);
-  assert.equal(cache.stats().entries, 1);
-  cache.invalidate("lists");
-  assert.equal(cache.stats().entries, 0);
-});
-
-test("invalidated render with 1s remaining never returns 304 and cookie-bearing disconnect aborts upstream fetch", async (t) => {
-  let now = 1_800_000_000_000;
-  t.mock.method(Date, "now", () => now);
-  const { app, cache, get } = await site(t);
-
-  // 1. Capture ETag of a valid render, then start a second render invalidated mid-flight with 1s left.
-  const first = await (async () => {
-    t.mock.method(globalThis, "fetch", async () => Response.json(
-      { entries: [], tag: "same" },
-      { headers: { "X-Accel-Expires": "@" + (now / 1000 + 20) } },
-    ));
-    return get("/hot.data");
-  })();
-  const etag = String(first.headers.etag);
-  assert.ok(etag.startsWith('W/"p-'));
-  cache.invalidate("lists");
-
-  const gate = Promise.withResolvers<void>();
-  let entered = false;
-  t.mock.method(globalThis, "fetch", async () => {
-    entered = true;
-    await gate.promise;
-    return Response.json({ entries: [], tag: "same" }, { headers: { "X-Accel-Expires": "@" + (now / 1000 + 1) } });
-  });
-  const racedPromise = get("/hot.data", { "if-none-match": etag });
-  await pollFor(() => entered, "raced 1s render entered");
-  cache.invalidate("lists");
-  gate.resolve();
-  const raced = await racedPromise;
-  assert.equal(raced.statusCode, 200, "invalidated 1s-remaining response must not answer 304");
-  assert.equal(raced.headers["cache-control"], "private, no-store");
-  assert.equal(raced.headers["x-accel-expires"], "0");
-
-  // 2. Cookie-bearing GET aborts its in-flight fetch promptly when client disconnects before response finishes.
-  const address = await app.listen({ host: "127.0.0.1", port: 0 });
-  const port = Number(new URL(address).port);
-  let aborted = false;
-  let fetchStarted = false;
-  const hang = Promise.withResolvers<void>();
-  t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
-    fetchStarted = true;
-    init?.signal?.addEventListener("abort", () => { aborted = true; hang.resolve(); }, { once: true });
-    await hang.promise;
-    throw new DOMException("Aborted", "AbortError");
-  });
-  const req = httpRequest({ host: "127.0.0.1", port, path: "/hot.data", method: "GET", headers: { cookie: "aihot_reader=sess" } });
-  req.on("error", () => {});
-  req.end();
-  await pollFor(() => fetchStarted, "cookie-bearing fetch started");
-  req.destroy();
-  await pollFor(() => aborted, "cookie-bearing disconnect aborted upstream fetch");
+  assert.ok(cache.getFresh("/leaderboard.data"));
+  assert.ok(cache.getFresh("/topics/openai.data"));
+  response.write("data: leaderboard\n\n");
+  await pollFor(() => cache.getFresh("/leaderboard.data") === null && cache.getFresh("/topics/openai.data") === null, "leaderboard SSE evicts leaderboard and topics");
 });

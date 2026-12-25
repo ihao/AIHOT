@@ -10,6 +10,7 @@ const sent: string[] = [];
 /** Holds the answer to a sent report back. */
 let answering: Promise<void> | null = null;
 const api = fakeApi(async (url, _res, req) => {
+  if (url.pathname === "/api/test-write") return { method: req.method };
   if (url.pathname !== "/api/site/feedback") return undefined;
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -20,8 +21,27 @@ const api = fakeApi(async (url, _res, req) => {
 
 let web: WebServer;
 let chrome: Browser;
-before(async () => { [web, chrome] = await Promise.all([startWebServer(api), chromium.launch({ channel: "chromium" })]); });
+before(async () => { [web, chrome] = await Promise.all([startWebServer(api), chromium.launch({ chromiumSandbox: true, channel: "chromium" })]); });
 after(async () => { await chrome?.close(); await web?.stop(); });
+
+test("the web server refuses writes to documents without reporting errors, and forwards API writes", async () => {
+  const before = web.logs();
+  for (const path of ["/", "/en", "/hot.data", "/unknown-page"]) {
+    for (const origin of ["https://foreign.example", "https://site.example", "null", undefined]) {
+      const response = await fetch(web.origin + path, { method: "POST", headers: origin === undefined ? {} : { origin }, redirect: "manual" });
+      assert.equal(response.status, 405, path);
+      assert.equal(response.headers.get("allow"), "GET, HEAD");
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.equal(response.headers.get("x-accel-expires"), "0");
+      if (path.endsWith(".data")) assert.equal(response.headers.get("x-robots-tag"), "noindex");
+      await response.text();
+    }
+  }
+  const write = await fetch(web.origin + "/api/test-write", { method: "POST" });
+  assert.equal(write.status, 200);
+  assert.deepEqual(await write.json(), { method: "POST" });
+  assert.equal(web.logs(), before);
+});
 
 test("a chosen screenshot is still there after a look at another page, until it is removed or sent", async () => {
   const context = await chrome.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });

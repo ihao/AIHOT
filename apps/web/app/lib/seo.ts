@@ -83,8 +83,8 @@ export function filterParams(f: TimelineFilters) {
 }
 
 /** What a search started from a feed keeps of it: its 一手 / category filter (精选, 全部动态 and the phone search alike). */
-export function filterKeep(f: Pick<TimelineFilters, "channel" | "category">): Record<string, string | null> {
-  return { channel: f.channel === "all" ? null : f.channel, category: f.category };
+export function filterKeep(f: Pick<TimelineFilters, "channel" | "category" | "tag">): Record<string, string | null> {
+  return filterParams(f);
 }
 
 /** Links in shared feed HTML carry only the destination's filters. Pagination starts over unless requested. */
@@ -175,6 +175,7 @@ export function pageMeta(input: PageMetaInput): MetaDescriptor[] {
 }
 
 export function organizationLd() {
+  if (!SITE.organization) return undefined;
   const base = siteUrl();
   const founder = SITE.organization.founder;
   const orgSameAs = (SITE.organization as { sameAs?: readonly string[] }).sameAs ?? [];
@@ -244,6 +245,7 @@ const orgRef = () => ({ "@id": `${siteUrl()}/#organization` });
  * Organization node is on the same page (the home and about pages), so an article page would name no one.
  */
 function siteOrganization() {
+  if (!SITE.organization) return undefined;
   const base = siteUrl();
   return { "@type": "Organization", "@id": `${base}/#organization`, name: SITE.organization.name, url: base, logo: { "@type": "ImageObject", url: `${base}/icon.png` } };
 }
@@ -254,13 +256,14 @@ function siteOrganization() {
  */
 export function siteLd(locale: Locale) {
   const base = siteUrl();
+  const organization = organizationLd();
   const t = translator(locale);
   const english = locale === "en" ? ENGLISH : null;
   // The site's address as the Chinese home has always given it (no trailing slash); the English home is /en.
   const home = locale === "en" ? address("/", locale) : base;
   const alternateNames = (SITE as { alternateNames?: readonly string[] }).alternateNames;
   return [
-    organizationLd(),
+    ...(organization ? [organization] : []),
     {
       "@context": "https://schema.org",
       "@type": "WebSite",
@@ -270,7 +273,7 @@ export function siteLd(locale: Locale) {
       url: home,
       description: english?.description ?? SITE_DESCRIPTION,
       inLanguage: inLanguage(locale),
-      publisher: orgRef(),
+      ...(SITE.organization ? { publisher: orgRef() } : {}),
     },
     {
       "@context": "https://schema.org",
@@ -286,8 +289,7 @@ export function siteLd(locale: Locale) {
       isAccessibleForFree: true,
       ...(SITE.since ? { temporalCoverage: `${SITE.since}/..` } : {}),
       keywords: english?.keywords ?? SITE.keywords,
-      creator: orgRef(),
-      publisher: orgRef(),
+      ...(SITE.organization ? { creator: orgRef(), publisher: orgRef() } : {}),
       distribution: [
         { "@type": "DataDownload", name: t("精选 RSS", "Top Picks RSS"), encodingFormat: "application/rss+xml", contentUrl: `${base}${feedPath("/feed.xml", locale)}` },
         { "@type": "DataDownload", name: t("全部动态 RSS", `All ${SITE.subject} News RSS`), encodingFormat: "application/rss+xml", contentUrl: `${base}${feedPath("/feed/all.xml", locale)}` },
@@ -337,8 +339,7 @@ export function articleLd(input: { locale: Locale; path: string; headline: strin
     ...(input.image ? { image: new URL(ogPath(input.image, input.locale), base).href } : {}),
     ...(input.section?.length ? { articleSection: input.section } : {}),
     isAccessibleForFree: true,
-    author: siteOrganization(),
-    publisher: siteOrganization(),
+    ...(SITE.organization ? { author: orgRef(), publisher: orgRef() } : {}),
     ...(input.basedOn ? { isBasedOn: input.basedOn } : {}),
   };
 }

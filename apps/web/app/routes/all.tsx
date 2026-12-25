@@ -90,7 +90,7 @@ export default function AllPage() {
   const busy = navigation.state === "loading" && !!navigation.location && pagePath(navigation.location.pathname) === "/all";
   const { channel, category } = filterParams(f);
   // A new search from here keeps the list's filter and, for a search, the chosen order (as the phone search does).
-  const keep = { channel, category, tab: f.q && params.get("tab") === "relevance" ? "relevance" : null };
+  const keep = { channel, category, tag: f.tag, tab: f.q && params.get("tab") === "relevance" ? "relevance" : null };
   const searchTabHref = (tab: "time" | "relevance") => feedListPath("/all", params, { tab: tab === "relevance" ? tab : null });
   const shownTag = f.tag ? displayTagIn(f.tag, locale) : null;
   const filtered = f.channel !== "all" || !!f.category || !!f.tag;
@@ -112,7 +112,7 @@ export default function AllPage() {
       {/* Phones: the feed bar, or for a search the query (tap to change it) and back to 全部. */}
       {f.q ? (
         <PhoneBar
-          back={{ to: "/all", label: ALL_BACK }}
+          back={{ to: listPath("/all", filterParams(f)), label: ALL_BACK }}
           center={
             <button type="button" onClick={(event) => openSearch(f.q ?? "", event.currentTarget)} className="flex h-11 min-w-0 max-w-full items-center gap-2 rounded-full bg-well px-3.5 text-ui-body text-ink ring-1 ring-inset ring-line-soft">
               <IconSearch size={16} className="shrink-0 text-ink-4" />

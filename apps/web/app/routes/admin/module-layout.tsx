@@ -1,6 +1,6 @@
 // The back office's shell for the modules' admin pages (ModulePage.admin): its own sidebar, listing those pages by
 // their nav names, instead of the site's. Only the admins a site module names get past its loader; everyone else
-// gets the site's 404.
+// gets the site's 404. The engine's own admin pages keep their layout (layout.tsx).
 import { data, Outlet, useNavigation } from "react-router";
 import { SITE } from "@aihot/site";
 import { RingMark } from "@aihot/site/brand/Logo.tsx";

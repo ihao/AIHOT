@@ -1,3 +1,4 @@
+import { PAID_FEATURES } from "@aihot/site";
 // Plane 4 reading-value & independent-source echo invariants (events/selection-value.ts):
 // a duplicate joining an already-selected fact stays eligible as representative without extra LLM calls;
 // a low-increment follow-up stays in /all without a selected seat and cannot be revived by copies;
@@ -74,13 +75,15 @@ process.env.DEEPSEEK_API_KEY = "test-key";
 const embeddings = await embeddingsStub();
 
 before(async () => {
+  // Exercise optional independent-echo comparisons using only this file’s mock provider.
+  PAID_FEATURES.readerCardComparison = true;
   await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,next_fetch_at) VALUES
     (${sourceId},'News value','rss','T1','editorial','2100-01-01'),
     (${ownArticles},'Owner articles','mp_account','T1_5','editorial','2100-01-01'),
     (${ownPosts},'Owner posts','x_search','T1_5','editorial','2100-01-01')`;
   installModules([{ name: "test-owner", independentSelectedSources: [ownArticles], independentSelectedEchoes: { [ownPosts]: ownArticles } }]);
 });
-after(async () => { installModules([]); await provider.close(); await embeddings.close(); await stopBoss(); await closeDb(); });
+after(async () => { PAID_FEATURES.readerCardComparison = false; installModules([]); await provider.close(); await embeddings.close(); await stopBoss(); await closeDb(); });
 
 let familyIndex = 0;
 const family = () => Array.from({ length: 24 }, (_, i) => String.fromCharCode(0x3400 + familyIndex * 30 + i)).join("") + (++familyIndex, "");
@@ -103,7 +106,7 @@ async function report(text: string, scope = "single", selected = true, from = so
     bodyText: text, bodyStatus: "ok", via: "fetch", publishedAt,
   });
   await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh,category,score,selected,output)
-    VALUES(${articleId},1,'rule','pass',${text},${text},'ai-products',80,${selected},
+    VALUES(${articleId},1,'rule','pass',${text},${text},'defi',80,${selected},
       ${sql.json({ scope, fact: scope === "composite" ? null : { title: text, subject: text, action, object: text } })})`;
   await publishArticle(articleId);
   return articleId;
@@ -243,7 +246,7 @@ test("a material revision rechecks value cleanly while keeping its confirmed fac
       bodyStatus: "ok", via: "fetch", publishedAt: article!.published_at,
     });
     await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh,category,score,selected,output)
-      VALUES(${id},${revision},'rule','pass',${revised},${revised},'ai-products',80,true,
+      VALUES(${id},${revision},'rule','pass',${revised},${revised},'defi',80,true,
         ${sql.json({ scope: "single", fact: { title: revised, subject: text, action, object: text } })})`;
     assert.equal((await state(id)).grouping_status, "pending");
 
@@ -408,12 +411,14 @@ test("a duplicate development rejected by Plane 4 stays out of 精选 without cr
   assert.equal(await cards([shown.id, dev]), 2);
 });
 
-test("history telling the news of a card stays out of selection and stays readable; with its own news it keeps its card", async () => {
+test("9BTC archives historical articles without paid comparisons and preserves a previous exclusion", async () => {
   resetStubs();
   const text = family();
   const shown = await root(text);
   selection = { addsValue: false, reason: "同一发布已被精选覆盖" };
   const late = await report(text + "晚到", "single", true, sourceId, daysAgo(3));
+  await sql`UPDATE articles SET selection_adds_value=false WHERE id=${late}`;
+  const before = provider.hits();
   assert.equal((await groupArticle(late)).verdict, "historical");
   const row = await state(late);
   assert.deepEqual([row.selected, row.eligible, row.selection_adds_value, row.fact_id], [false, true, false, null]);
@@ -422,6 +427,7 @@ test("history telling the news of a card stays out of selection and stays readab
   selection = { addsValue: true, reason: "另有新信息" };
   const own = await report(text + "另有其事", "single", true, sourceId, daysAgo(3));
   assert.equal((await groupArticle(own)).verdict, "historical");
+  assert.equal(provider.hits(), before, "no remote re-evaluation of history");
   assert.deepEqual([(await state(own)).selected, (await state(own)).selection_value_reason], [true, "历史资料按原文时间归档"]);
 });
 
@@ -516,6 +522,12 @@ test("the owner's post on the same news gives way to their article, whichever ca
     pairAnswer = "SAME_OCCURRENCE";
     const later = await report(text + "文章", scope, true, ownArticles, publishedAt);
     const result = await groupArticle(later);
+    if (result.verdict === "historical") {
+      assert.ok(Date.now() - publishedAt.getTime() > 48 * 3_600_000);
+      assert.equal(pairCalls, 0, "the history branch cannot pay for echo comparisons");
+      assert.deepEqual([(await state(earlier.id)).selected, (await state(later)).eligible, result.retired], [true, true, undefined]);
+      continue;
+    }
     assert.deepEqual([(await state(earlier.id)).selected, (await state(later)).selected, result.retired], [false, true, [earlier.id]], `${scope} ${publishedAt}`);
     assert.ok(String((await state(earlier.id)).selection_value_reason).includes(text));
   }
@@ -591,7 +603,7 @@ test("a revision that lets the owner's article into selection replaces their pos
   const revised = text + "文章补全";
   await upsertMaterial({ sourceId: ownArticles, url: row!.url, title: revised, bodyText: revised, bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
   await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh,category,score,selected,output)
-    VALUES(${article},2,'rule','pass',${revised},${revised},'ai-products',80,true,${sql.json({ scope: "single", fact: { title: revised, subject: text, action: "发布", object: text } })})`;
+    VALUES(${article},2,'rule','pass',${revised},${revised},'defi',80,true,${sql.json({ scope: "single", fact: { title: revised, subject: text, action: "发布", object: text } })})`;
   const result = await groupArticle(article);
   assert.deepEqual([result.verdict, result.retired], ["kept", [post]]);
   assert.deepEqual([(await state(article)).selected, (await state(post)).selected], [true, false]);
@@ -636,7 +648,7 @@ test("a revision of an owner's post that stayed out does not bring its card back
   const revised = text + "帖子改了措辞";
   await upsertMaterial({ sourceId: ownPosts, url: row!.url, title: revised, bodyText: revised, bodyStatus: "ok", via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
   await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh,category,score,selected,output)
-    VALUES(${post},2,'rule','pass',${revised},${revised},'ai-products',80,true,${sql.json({ scope: "single", fact: { title: revised, subject: text, action: "发布", object: text } })})`;
+    VALUES(${post},2,'rule','pass',${revised},${revised},'defi',80,true,${sql.json({ scope: "single", fact: { title: revised, subject: text, action: "发布", object: text } })})`;
   assert.equal((await groupArticle(post)).verdict, "kept");
   assert.deepEqual([(await state(post)).selected, (await state(article.id)).selected], [false, true]);
   activeEditorialIndex.clear();
