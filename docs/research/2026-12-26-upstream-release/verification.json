@@ -1,0 +1,227 @@
+{
+  "at": "2026-12-25T16:45:31.463639+00:00",
+  "applicationCommit": "48a9e91ff2ed898f0417ba7aa6b5326cd66b13c1",
+  "upstreamCommit": "ade467cff5cd9b5bf71c60c375e8174d3e85b742",
+  "previousApplication": "8ffeceda142d0a5c17700001de850acfd8ba1a8f",
+  "node": "v24.22.2",
+  "containers": [
+    {
+      "role": "api",
+      "image": "ninebtc-upstream:48a9e91",
+      "imageId": "sha256:749372db195f1c3b0990b58ad390dd0acbe531673995b130b756181525757043",
+      "running": true,
+      "restarts": 0,
+      "startedAt": "2026-12-25T16:40:21.596483445Z",
+      "stopTimeout": null
+    },
+    {
+      "role": "web",
+      "image": "ninebtc-upstream:48a9e91",
+      "imageId": "sha256:749372db195f1c3b0990b58ad390dd0acbe531673995b130b756181525757043",
+      "running": true,
+      "restarts": 0,
+      "startedAt": "2026-12-25T16:40:22.781211237Z",
+      "stopTimeout": null
+    },
+    {
+      "role": "worker",
+      "image": "ninebtc-upstream:48a9e91",
+      "imageId": "sha256:749372db195f1c3b0990b58ad390dd0acbe531673995b130b756181525757043",
+      "running": true,
+      "restarts": 0,
+      "startedAt": "2026-12-25T16:40:51.700995649Z",
+      "stopTimeout": 515
+    }
+  ],
+  "runtimeConfig": {
+    "mismatches": [],
+    "allOldRuntimeValuesPreserved": true
+  },
+  "conservation": {
+    "unchangedDatabase": true,
+    "snapshotTablesMatched": 72,
+    "snapshotNoopMigrations": 2,
+    "liveChecksMatched": 21,
+    "asOf": "2026-12-25T16:39:55Z",
+    "countsBeforeAndAfter": {
+      "schema": 180,
+      "archive": 10,
+      "articles": 16908,
+      "analyses": 17344,
+      "quotes": 23560,
+      "binding": 14234,
+      "sources": 110,
+      "publications": 15879,
+      "listed": 10977,
+      "selected": 999,
+      "seated": 811,
+      "selected_state": 965,
+      "reports": 95,
+      "receipts": 96877,
+      "unknown": 22,
+      "attempts": 97794,
+      "model_cost": 1,
+      "limits": 9,
+      "price": 4,
+      "price_evidence": 4
+    }
+  },
+  "backup": {
+    "databaseRestored": true,
+    "dataArchiveRestoredAndCompared": true,
+    "dataEntries": 6117
+  },
+  "localBackupTimer": "active",
+  "regressions": {
+    "test1": {
+      "tests": 1669,
+      "pass": 1629,
+      "fail": 2,
+      "skipped": 38,
+      "cancelled": 0
+    },
+    "testextra": {
+      "tests": 16,
+      "pass": 16,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0
+    },
+    "selected": {
+      "tests": 75,
+      "pass": 74,
+      "fail": 1,
+      "skipped": 0,
+      "cancelled": 0
+    },
+    "recheck": {
+      "tests": 81,
+      "pass": 81,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0
+    },
+    "web": {
+      "tests": 150,
+      "pass": 144,
+      "fail": 0,
+      "skipped": 6,
+      "cancelled": 0
+    },
+    "scope": {
+      "test1": "backend and modules, including a separate performance run",
+      "testextra": "backup suite as ordinary user",
+      "selected": "first targeted run concurrent with image build",
+      "recheck": "two additional API logging rounds and all 75 targeted tests from the release commit",
+      "web": "full browser rerun"
+    }
+  },
+  "checks": {
+    "local": 30,
+    "public": 30
+  },
+  "runtime": {
+    "migrationCount": 180,
+    "heartbeatAgeSeconds": 34,
+    "heartbeatRelease": "48a9e91ff2ed898f0417ba7aa6b5326cd66b13c1",
+    "startedAt": "2026-12-25T16:40:55.360Z",
+    "jobsSinceStart": [
+      {
+        "job": "content.sweep",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "content.translate",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "hot.rank",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "market.btc-usd",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "ops.alerts",
+        "status": "ok",
+        "count": 1
+      },
+      {
+        "job": "sources.schedule",
+        "status": "ok",
+        "count": 5
+      }
+    ],
+    "moneyPolicy": {
+      "enabled": false,
+      "dayLimitCny": 9.0,
+      "rollingLimitCny": 9.0
+    },
+    "sources": {
+      "total": 110,
+      "enabled": 80,
+      "siteFulltext": 0,
+      "syndicateFulltext": 0
+    },
+    "newQuotes": 1,
+    "latestQuote": "2026-12-25T16:44:59.224+00:00",
+    "newRequests": 0,
+    "newUnknown": 0,
+    "unknownAttempts": 22,
+    "unknownReceipts": 22,
+    "newArticles": 0,
+    "newBindings": 0,
+    "archiveTables": 10,
+    "dbReadOnly": "off",
+    "newFigureRepairs": 0,
+    "sourceFetches": 12
+  },
+  "releaseStageUtc": [
+    "2026-12-25T16:39:36Z draining previous worker while public site remains available",
+    "2026-12-25T16:39:37Z archiving data volume and checking active database",
+    "2026-12-25T16:40:01Z starting candidate API and web with unchanged database",
+    "2026-12-25T16:40:33Z new API and web ready - checking public and local reader",
+    "2026-12-25T16:40:50Z all 21 checks match - starting new worker",
+    "2026-12-25T16:41:02Z completed"
+  ],
+  "clientChecks": {
+    "publicSmoke": 30,
+    "mcpTools": 7,
+    "mcpExpectedSuccesses": 8,
+    "mcpExpectedRejections": 5,
+    "desktopAndPhoneClickPath": [
+      "BTC",
+      "prediction market",
+      "article quote",
+      "admin login page"
+    ],
+    "freshPriceAndTimeMatch": [
+      "Chromium 1440x900",
+      "WebKit 390x844"
+    ],
+    "shortWindowReachedLastAsideCard": "Chromium 1366x500"
+  },
+  "transition": {
+    "observedHttp502Bjt": [
+      "00:40:13",
+      "00:40:20",
+      "00:40:27"
+    ],
+    "observedRecoveryBjt": "00:40:34",
+    "webErrorsBeforeApiReady": 11
+  },
+  "followUp": {
+    "at": "2026-12-26T00:47:10+08:00",
+    "successfulFetchRuns": 17,
+    "completedQueueJobs": 31,
+    "errorOr5xxLogMatchesSinceBjt004034": 0,
+    "newArticles": 0,
+    "newModelRequests": 0,
+    "mobileCheck": "WebKit at 390x844 passed separately after the combined run remained pending"
+  }
+}
