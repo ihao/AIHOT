@@ -221,7 +221,13 @@ async function handle(req: IncomingMessage, res: ServerResponse, cache: SsrCache
     return proxyToApi(req, res, { "x-forwarded-for": client, "x-real-ip": client });
   }
 
-  if ((req.method === "GET" || req.method === "HEAD") && pathname.includes(".") && (await serveStatic(pathname, res))) return;
+  // Form writes are owned by the API. The document router accepts only reads.
+  if (!reading) {
+    if (pathname.endsWith(".data")) res.setHeader("X-Robots-Tag", "noindex");
+    res.writeHead(405, { Allow: "GET, HEAD", "Cache-Control": "private, no-store", "X-Accel-Expires": "0", "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("Method not allowed");
+  }
+  if (pathname.includes(".") && (await serveStatic(pathname, res))) return;
 
   const target = req.url ?? "/";
   // An origin-form target is a path even when it starts with //, not a new URL authority.

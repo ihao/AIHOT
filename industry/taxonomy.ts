@@ -70,7 +70,7 @@ export const PUBLISHER_DOMAINS: ReadonlyArray<{ entityId: string; domains: reado
 export const IDENTITY_CONTEXT_ALIASES: ReadonlyArray<{ entityId: string; pattern: RegExp }> = [];
 
 /** No single launch kind applies to all Web3 events. */
-export const RELEASE: { category: string; tag: string; unit: string } | null = null;
+export const RELEASE: { category: string; tag: string; unit: string; leadCategory?: string } | null = null;
 export const PLAIN_TERMS: readonly string[] = ["web3", "api", "defi", "rwa", "dex", "dao", "btc", "eth", "sol", "tvl", "l1", "l2"];
 
 // Preserve Web3 tag names and only use the explicit, unambiguous identity lexicon for clustering.

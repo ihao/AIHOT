@@ -262,18 +262,22 @@ async function chatOnce<S extends z.ZodType>(opts: ChatJsonOptions<S>, plan?: Re
     ...(spec.extra ?? {}),
   };
 
+  const paid: ReceiptRequest = { ...request, providerCapacityKey: capacityKey, fallbackFor };
   const receipt = await paidRequest(
-    { ...request, providerCapacityKey: capacityKey, fallbackFor },
+    paid,
     async () => {
       const started = performance.now();
       let res: Response;
       let text: string;
       try {
+        // Start the clock at dispatch, after receipt admission. Only feedback has a shared
+        // forwarding deadline. In particular a backup must not cut a paid primary attempt short.
+        if (spec.service === "dashscope" && opts.purpose === "judge_feedback") paid.deadline ??= AbortSignal.timeout(timeoutMs);
         res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
           body: JSON.stringify(body),
-          redirect: "error", signal: AbortSignal.timeout(timeoutMs),
+          redirect: "error", signal: paid.deadline ?? AbortSignal.timeout(timeoutMs),
         });
         text = await res.text();
         if (res.status === 429) {

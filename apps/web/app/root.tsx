@@ -13,17 +13,24 @@ import { TabBar } from "./components/shell/TabBar";
 import { PullToRefresh } from "./components/shell/PullToRefresh";
 import { usePageTransition } from "./components/shell/transitions";
 import { useDisclosureMotion } from "./lib/disclosure";
+import { useQuietScrollbars } from "./lib/scrollbars";
 import { SearchOverlay } from "./features/search/SearchOverlay";
 import { BackToTop, NavigationProgress, refreshAsked } from "./components/shell/Chrome";
 import { EnglishHint } from "./components/shell/EnglishHint";
 import { buttonClass } from "./components/ui/Controls";
 import { rememberPage, APPEARANCE_BOOT_SCRIPT, THEME_COLOR, useAppearanceSync } from "./lib/local-state";
+import { streamsLoaderScript, TEXT_ENCODER_STREAM_BOOT_SCRIPT } from "./lib/stream-compat";
+import streamsPonyfillUrl from "web-streams-polyfill/dist/ponyfill.js?url&no-inline";
 import { loadOr404, documentRead } from "./lib/api.server";
 import { useHydrated, useHydratedFlag } from "./lib/hydration";
 import { titled } from "./lib/seo";
 import { webModules } from "./site-modules";
 import { Link } from "./lib/link";
 import { feedPath, localeOf, translator, useLocale, useT } from "./lib/i18n";
+
+// Runs before route modules (including English labels evaluated on import) and web-vitals.
+// Older Blink shells lack Array.prototype.at even when the rest of the page hydrates.
+const ARRAY_AT = 'if(!Array.prototype.at)Object.defineProperty(Array.prototype,"at",{configurable:true,writable:true,value:function at(i){var n=this.length,k=Math.trunc(+i)||0;if(k<0)k+=n;if(k>=0&&k<n)return this[k]}})';
 
 export const links: Route.LinksFunction = () => [
   { rel: "icon", href: "/favicon.ico", sizes: "any" },
@@ -58,6 +65,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <meta name="theme-color" media="(prefers-color-scheme: light)" content={THEME_COLOR.light} />
         <meta name="theme-color" media="(prefers-color-scheme: dark)" content={THEME_COLOR.dark} />
         <meta name="apple-mobile-web-app-title" content={SITE.name} />
+        <script dangerouslySetInnerHTML={{ __html: ARRAY_AT }} />
+        <script dangerouslySetInnerHTML={{ __html: streamsLoaderScript(streamsPonyfillUrl) }} />
+        <script dangerouslySetInnerHTML={{ __html: TEXT_ENCODER_STREAM_BOOT_SCRIPT }} />
         <script dangerouslySetInnerHTML={{ __html: APPEARANCE_BOOT_SCRIPT }} />
         {webModules().map((m) => m.root?.bootScript && <script key={m.name} dangerouslySetInnerHTML={{ __html: m.root.bootScript }} />)}
         <Meta />
@@ -128,6 +138,7 @@ export default function App() {
   useEffect(() => rememberPage(pathname + search), [pathname, search]);
   usePageTransition();
   useDisclosureMotion();
+  useQuietScrollbars();
   // iOS Safari only shows :active (pressed) styles once the document listens for touches.
   useEffect(() => {
     const noop = () => {};

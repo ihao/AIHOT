@@ -10,7 +10,10 @@ import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { analyzeArticle, buildMaterial, loadAnalyzeInput, normalizeAnalysis, normalizeStructure, runAnalysis, selectionThreshold, StructureSchema, type AnalyzeInputArticle, UNDERSTAND_FLOOR } from "@aihot/backend/editorial/analyze";
+import { PAID_FEATURES } from "@aihot/site";
+import { overrideFields } from "@aihot/backend/admin/content";
 import { createSource, updateSource } from "@aihot/backend/admin/sources";
+import { collectFindings } from "@aihot/backend/operations/alerts";
 import { processArticle, queueProcessing } from "@aihot/backend/jobs/content";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { isPoolEligible } from "@aihot/backend/publication/rules";
@@ -30,7 +33,7 @@ const CLASSED_SOURCE = `test-analyze-classed-${T}`;
 
 interface Req { step: AnalysisStep; marker: string; user: string; temperature: number; maxTokens: number }
 const requests: Req[] = [];
-const MARKERS = ["OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL"];
+const MARKERS = ["NO_REPAIR", "OUTAGE_SHORT", "OUTAGE_ARTICLE", "OUTAGE_TITLEONLY", "CLEAR", "EARLY_HIGH", "EARLY_LOW", "NEAR_UNSEL", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文", "WORDY", "REFUSAL", "RENUMBER", "UNMENDED", "SLIPPED", "UNFIXED", "DOUBLED", "ECOSYS", "CLASS_RAISE_BAND", "BAD_STRUCT", "BAD_MERGED_KEY", "BAD_MERGED_EMPTY", "SPLIT_MODEL", "UNCONFIRMED_EMPTY", "UNCONFIRMED_SUMMARY"];
 // The scores sit around the pack's T1 threshold and critical band, so each case means the same
 // after a site recalibrates them: in-band scores take two votes, out-of-band scores early-stop after one,
 // selected items run content understanding and unselected items run merged structure+summary.
@@ -56,6 +59,10 @@ const scoreAnswers: Record<string, number[]> = {
   REFUSAL: [T1, T1],
   RENUMBER: [T1, T1],
   UNMENDED: [T1, T1],
+  NO_REPAIR: [T1, T1],
+  SLIPPED: [T1, T1],
+  UNFIXED: [T1, T1],
+  DOUBLED: [T1 - 17, T1 - 17],
   ECOSYS: [CLASS_FLOOR, CLASS_FLOOR - 1],
   CLASS_RAISE_BAND: [Math.min(100, T1 + 12 + 3), CLASS_FLOOR - 2],
   BAD_MERGED_KEY: [Math.max(0, T1 - 12 - 5), 42],
@@ -64,6 +71,7 @@ const scoreAnswers: Record<string, number[]> = {
   OUTAGE_SHORT: [Math.max(0, T1 - 12 - 7), 42],
   OUTAGE_ARTICLE: [Math.max(0, T1 - 12 - 7), 42],
   OUTAGE_TITLEONLY: [Math.max(0, T1 - 12 - 7), 42],
+  UNCONFIRMED_SUMMARY: [T1 - 21, T1 - 21],
 };
 
 const WORDY = ["WORDY", "REFUSAL", "RENUMBER", "UNMENDED"];
@@ -91,6 +99,10 @@ const provider = await stub(async (_hit, req) => {
   // Copy with a word a site keeps from readers (added to the pack's list below), and its mended form: whole (WORDY),
   // refused by the provider, with a number changed, or with as many such words as before.
   if (step === "understand" && WORDY.includes(marker)) return answer({ itemType: ITEM_TYPES[0], authorRole: "principal", tags: [], editorialJudgment: `理由里有禁用词 ${marker}`, titleZh: `标题里有禁用词 ${marker}`, summaryZh: `${marker} 的摘要。第二句补充 3 个数字。` });
+  // An amount ten times the original's, and its mended form: right (SLIPPED), or right with another number changed (UNFIXED).
+  if (step === "understand" && (marker === "SLIPPED" || marker === "UNFIXED" || marker === "NO_REPAIR")) return answer({ itemType: ITEM_TYPES[0], authorRole: "observer", tags: [], editorialJudgment: `理由 ${marker}`, titleZh: `2000 亿美元融资受阻 ${marker}`, summaryZh: `${marker} 的目标从 300 亿美元下调。第二句说有 3 家投资方。` });
+  if (step === "figures" && marker === "DOUBLED") return answer({ titleZh: `速度快 17 倍 ${marker}`, summaryZh: `${marker} 快 17 倍。第二句补充影响。`, reasonZh: null });
+  if (step === "figures") return answer({ titleZh: `200 亿美元融资受阻 ${marker}`, summaryZh: `${marker} 的目标从 300 亿美元下调。第二句说有 ${marker === "UNFIXED" ? 5 : 3} 家投资方。`, reasonZh: `理由 ${marker}` });
   // A refusal in a provider's own words: each provider words its own, and the same request would meet it again.
   if (step === "wording" && marker === "REFUSAL") return new Reply(400, { error: { message: "request refused", type: "invalid_request_error" } });
   if (step === "wording") {
@@ -106,6 +118,9 @@ const provider = await stub(async (_hit, req) => {
     return answer({ category: "infrastructure", tags: ["公链/基础设施", "协议升级"], subjects: ["uniswap", "unknown-co"], scope: "single", fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null, evidence: "Uniswap released a protocol upgrade", conditions: [] } });
   }
   if (step === "structure_summarize") {
+    if (marker === "DOUBLED") {
+      return answer({ category: "ai-products", tags: ["产品更新"], subjects: [], scope: "single", fact: null, titleZh: `速度快 17 17 倍 ${marker}`, summaryZh: `${marker} 快 17 倍。第二句补充影响。` });
+    }
     if (marker === "BAD_MERGED_KEY") {
       return answer({
         category: "infrastructure", tags: ["公链/基础设施"], subjects: [], scope: "single", fact: null,
@@ -139,6 +154,8 @@ before(async () => {
     (${SOURCE}, 'Test analyze source', 'rss', 'T1', 'editorial', '2100-01-01'),
     (${X_SOURCE}, 'Test X account', 'x_search', 'T1', 'editorial', '2100-01-01'),
     (${CLASSED_SOURCE}, 'Test official source that gets a class', 'rss', 'T1', 'editorial', '2100-01-01')`;
+  // The whole file runs within a minute, and an edition may send every step to one service.
+  await sql`UPDATE budgets SET per_minute = 10000`;
 });
 after(async () => {
   active?.scoreAnswer.open(); active?.structureAnswer.open(); active?.writingAnswer?.open();
@@ -212,6 +229,67 @@ test("the first copy stands when the provider refuses the mend, the mend changes
   } finally {
     (READER_WORDING as Array<readonly [RegExp, string]>).pop();
   }
+});
+
+const FUNDING = "The company struggles to close a $20 billion round, down from an original target of $30 billion. ".repeat(8);
+
+test("9BTC flags a mismatched figure without a new paid request by default", async () => {
+  assert.equal(PAID_FEATURES.figureRepair, false);
+  const id = await article("NO_REPAIR", { bodyText: `NO_REPAIR: ${FUNDING} (${T})` });
+  await analyzeArticle(id);
+  assert.ok((await row(id)).output.figureProblems.length > 0);
+  assert.equal(calls("NO_REPAIR").includes("figures"), false);
+  const receipts = await sql`SELECT 1 FROM receipts WHERE subject = ${`article:${id}@1`} AND purpose = 'mend_figures'`;
+  assert.equal(receipts.length, 0);
+});
+
+test("an amount that does not match the original goes back once to its writer, with the original", async (t) => {
+  PAID_FEATURES.figureRepair = true;
+  t.after(() => { PAID_FEATURES.figureRepair = false; });
+  const id = await article("SLIPPED", { bodyText: `SLIPPED: ${FUNDING} (${T})` });
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.deepEqual([r.title_zh, r.reason_zh, r.output.figureProblems], ["200 亿美元融资受阻 SLIPPED", "理由 SLIPPED", undefined], "the mended copy is stored");
+  const sent = requests.find((q) => q.marker === "SLIPPED" && q.step === "figures")!;
+  assert.match(sent.user, /标题里的“2000 亿”.*原文写的是“20 billion”，即 200 亿/);
+  assert.ok(sent.user.includes("struggles to close a $20 billion round"), "the original goes with it");
+  assert.ok(!sent.user.includes("“300 亿”"), "an amount the original has is not named");
+  const receipts = await sql<{ purpose: string; model: string }[]>`SELECT purpose, model FROM receipts WHERE subject = ${`article:${id}@1`} AND purpose IN ('understand_article', 'mend_figures')`;
+  assert.deepEqual([receipts.length, new Set(receipts.map((x) => x.model)).size], [2, 1], "the model that wrote it mends it");
+  await analyzeArticle(id);
+  assert.equal(calls("SLIPPED").filter((s) => s === "figures").length, 1, "analysing again does not pay for it again");
+});
+
+test("a mend that changes another number leaves the first copy, listed for a day until someone corrects it", async (t) => {
+  PAID_FEATURES.figureRepair = true;
+  t.after(() => { PAID_FEATURES.figureRepair = false; });
+  const id = await article("UNFIXED", { bodyText: `UNFIXED: ${FUNDING} (${T})` });
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.equal(r.title_zh, "2000 亿美元融资受阻 UNFIXED");
+  assert.equal(r.output.figureProblems.length, 1);
+  assert.equal(calls("UNFIXED").filter((s) => s === "figures").length, 1, "one mend, not more");
+  await getBoss(); // collectFindings reads the job tables
+  await publishArticle(id);
+  const listed = async (now = Date.now()) => (await collectFindings(now)).find((f) => f.key === "copy.figures" && f.detail!.includes(id));
+  const finding = (await listed())!;
+  assert.deepEqual([finding.level, finding.agentOnly], ["later", true]);
+  assert.match(finding.detail!, /标题里的“2000 亿”/);
+  assert.equal(await listed(Date.now() + 25 * 3600_000), undefined, "gone with the day");
+  await overrideFields(id, { fields: { category: "defi" }, reason: "分类不对", version: 0 }, "test");
+  assert.ok(await listed(), "a correction of something else leaves it listed");
+  await overrideFields(id, { fields: { title: "200 亿美元融资受阻" }, reason: "数字写错", version: 1 }, "test");
+  assert.equal(await listed(), undefined, "gone once corrected");
+});
+
+test("a number written twice in a row is mended in an unselected item's title too", async (t) => {
+  PAID_FEATURES.figureRepair = true;
+  t.after(() => { PAID_FEATURES.figureRepair = false; });
+  const id = await article("DOUBLED");
+  await analyzeArticle(id);
+  const r = await row(id);
+  assert.deepEqual([r.selected, r.title_zh], [false, "速度快 17 倍 DOUBLED"]);
+  assert.equal(calls("DOUBLED").filter((s) => s === "figures").length, 1, "its 17 is not held against the original, only the repetition");
 });
 
 test("structure retains head and tail grounded conditions, rejects omitted middle or invented quotes, and does not infer missing scope", async () => {
@@ -353,6 +431,20 @@ test("the prefilter's BLOCK and UNKNOWN stop later steps even with material", as
   assert.deepEqual(calls("BARE"), []);
 });
 
+test("an unconfirmed fetch with nothing to fall back on still waits for the page; with an excerpt it is judged on that", async () => {
+  // No body and no excerpt: a judgement would run on the title alone and strand the article unjudged.
+  const empty = await article("UNCONFIRMED_EMPTY", { bodyText: null, excerpt: null, bodyStatus: "unconfirmed" });
+  const first = await analyzeArticle(empty);
+  assert.deepEqual([first!.needsBody, first!.output], [true, null], "waits for the page again");
+  assert.deepEqual(calls("UNCONFIRMED_EMPTY"), [], "no model call on an empty basis");
+  // The excerpt is the floor the degradation needs: the article is judged on it.
+  const judged = await article("UNCONFIRMED_SUMMARY", { bodyText: null, bodyStatus: "unconfirmed", excerpt: `UNCONFIRMED_SUMMARY: a feed summary to judge on (${T}).` });
+  const second = await analyzeArticle(judged);
+  assert.equal(second!.output!.relevance, "pass");
+  assert.equal(second!.output!.selected, false);
+  assert.deepEqual(calls("UNCONFIRMED_SUMMARY").sort(), ["prefilter", "score", "score", "structure_summarize"]);
+});
+
 test("a feed summary alone: the article page is fetched first, then the whole article is judged", async () => {
   const id = await article("THIN", { bodyText: null, bodyStatus: "pending", excerpt: `THIN: a short feed summary (${T}).` });
   // The queue sends it to extraction although its source does not ask for full text (the sweep does
@@ -444,6 +536,36 @@ test("after the admin gives a source a class, analysing again reuses paid scores
   assert.equal(created.created && created.source.selection_class, CLASS, "a new source can start with a class");
   assert.equal(created.created && created.source.owner_entity_id, "ethereum", "a new source can start with its owner entity");
   await assert.rejects(updateSource(CLASSED_SOURCE, { patch: { owner_entity_id: "   " }, version: await version() }, "test"), "blank owner entity is rejected");
+});
+
+test("9BTC applies the same two-vote threshold to revisions of a published selection", async () => {
+  const revise = async (name: string, revision: number, scores: number[]) => {
+    scoreAnswers.CLEAR = [...scores];
+    const id = await article("CLEAR", { url: `https://example.com/standing-${name}-${T}`, title: `CLEAR ${name} ${T} edit ${revision}`, bodyText: `CLEAR ${name} edit ${revision}: ${LONG} (${T})` });
+    await processArticle(id);
+    assert.equal(scoreAnswers.CLEAR.length, 0, `${name}@${revision}: every vote that can change the outcome is asked for`);
+    return id;
+  };
+  // Grouping settles; the publication then follows the judgement.
+  const settle = async (id: string) => {
+    await sql`UPDATE articles SET grouping_status = 'complete', grouped_at = now(), selection_adds_value = true WHERE id = ${id}`;
+    await publishArticle(id);
+    return (await sql<{ selected: boolean; reason: string | null }[]>`SELECT selected, reason FROM publications WHERE article_id = ${id}`)[0]!;
+  };
+
+  const id = await revise("published", 1, [T1, T1]);
+  assert.equal((await settle(id)).selected, true);
+  await revise("published", 2, [T1 - 14, T1 + 3]);
+  assert.equal((await settle(id)).selected, false, "even 5.5 points under leaves the selection");
+  assert.equal((await analyzeArticle(id))!.output!.selected, false, "a repeated job reaches the same verdict");
+  await revise("published", 3, [T1, T1 - 12]);
+  assert.equal((await settle(id)).selected, false, "6 under leaves");
+  await revise("published", 4, [T1 - 1, T1 - 1]);
+  assert.equal((await settle(id)).selected, false, "once out, it needs the threshold again");
+
+  const unpublished = await revise("unpublished", 1, [T1, T1]);
+  await revise("unpublished", 2, [T1 - 1, T1 - 1]);
+  assert.equal((await row(unpublished)).selected, false, "a selection readers never saw gets no allowance");
 });
 
 test("analysing the same revision again reuses every paid answer", async () => {
@@ -542,7 +664,8 @@ test("SIGTERM during the final paid writing call still commits the complete anal
     bodyStatus: "ok", language: "en", via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
   const jobId = await boss.send(queue, { articleId }, { singletonKey: articleId });
   const running = worker(queue);
-  await Promise.race([Promise.all([running.ready, active.writingAsked!.promise]), running.done.then(() => assert.fail("worker exited before writing"))]);
+  // Structure and writing start together and a stopping worker sends nothing new: both must have left before the signal.
+  await Promise.race([Promise.all([running.ready, active.structureAsked.promise, active.writingAsked!.promise]), running.done.then(() => assert.fail("worker exited before writing"))]);
   running.child.kill("SIGTERM"); await running.stopping;
   active.writingAnswer!.open(); await running.done;
   assert.deepEqual(active.calls.slice().sort(), ["prefilter", "score", "score", "structure", "understand"]);

@@ -1,3 +1,4 @@
+import { GROUPING_PACK } from "@aihot/industry/taxonomy";
 import { PAID_FEATURES } from "@aihot/site";
 import { pollFor } from "./poll.ts";
 // Event grouping invariants: an editor's decision made while the model is deciding stands; a
@@ -1261,6 +1262,29 @@ test("GRAY_FACT LLM-approved DIFF_OCC (teaser vs launch) still merges into same-
   } finally {
     relation = prevRel;
   }
+});
+
+test("an account name that states its owner's product team sets neither their post nor the launch it joins apart", async (t) => {
+  // Simulate two distinct product surfaces without teaching the site's vocabulary a fixture.
+  const previous = GROUPING_PACK.hostSurfaces;
+  GROUPING_PACK.hostSurfaces = [/uniswap wallet/i, /uniswap exchange/i];
+  t.after(() => { GROUPING_PACK.hostSurfaces = previous; });
+  hold = gate();
+  hold.open();
+  const employee = `test-events-employee-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at)
+            VALUES (${employee}, 'X：测试员（Uniswap Wallet） (@tester)', 'x_search', 'T2', 'editorial', '2100-01-01')`;
+  const details = "Uniswap Exchange 正式发布 Router v9.1.0，主打更快的路由查询和更优的跨池报价，费率与上一代持平，今日起向所有用户开放。";
+  const asked = provider.hits();
+  const launch = await groupArticle(await report("team-launch", "Uniswap Exchange 发布 Router v9.1.0，路由速度提升一倍", details));
+  const theirs = await groupArticle(await report("team-employee", "Uniswap Exchange 发布 Router v9.1.0，路由速度翻倍", details, new Date(), employee));
+  assert.deepEqual([theirs.verdict, theirs.factId], ["same-fact", launch.factId]);
+
+  // The next report reads the sources of existing members back from the database.
+  activeEditorialIndex.clear();
+  const next = await groupArticle(await report("team-next", "Uniswap Exchange 发布 Router v9.1.0，今日上线", details.replace("费率与上一代持平，", "")));
+  assert.deepEqual([next.verdict, next.factId], ["same-fact", launch.factId]);
+  assert.equal(provider.hits(), asked, "no report of the launch needs the model to join it");
 });
 
 test("DB reloadDirty reset adding a conflicting version to a targeted fact is caught under commit lock", async () => {

@@ -344,6 +344,7 @@ function spokenTime(time: string): string {
 export const PAID_FEATURES = {
   readerCardComparison: false,
   feedbackNoiseJudgement: false,
+  figureRepair: false,
 };
 
 /**

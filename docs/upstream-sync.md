@@ -1,6 +1,6 @@
 # 9BTC 上游持续合并约定
 
-当前基线为 `origin/main` 的 `7ea6cb73e4a7b2b0ea092f5a720f3c7dcb9340c9`，业务分支为 `feat/9btc-web3`。详见[2026 年 12 月整合记录](research/2026-12-13-upstream-release.md)和[长期决策](9btc-upstream-decisions.md)。上次增量基线为 `cd424b0`。保留两条提交历史，后续继续增量合并。
+当前基线为 `origin/main` 的 `ade467cff5cd9b5bf71c60c375e8174d3e85b742`，业务分支为 `feat/9btc-web3`。详见[本次整合记录](research/2026-12-26-upstream-release.md)和[长期决策](9btc-upstream-decisions.md)。上次增量基线为 [`7ea6cb7`](research/2026-12-13-upstream-release.md)。保留两条提交历史，后续继续增量合并。
 
 ## 冲突优先级
 

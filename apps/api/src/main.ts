@@ -24,7 +24,7 @@ if (config.environmentName === "production" && ADMIN && !(config.adminPassword &
 
 const app = await buildApp({ originCache: true });
 await app.listen({ port: config.apiPort, host: process.env.API_HOST || "127.0.0.1" });
-startHeartbeat(`api:${config.apiPort}`);
+const stopHeartbeat = startHeartbeat(`api:${config.apiPort}`);
 startWorkerWatchdog();
 
 process.on("unhandledRejection", (reason) => {
@@ -37,6 +37,7 @@ const shutdown = async () => {
   stopping = true;
   setTimeout(() => process.exit(1), 10_000).unref();
   await app.close();
+  await stopHeartbeat();
   closeSearchIndex();
   await closeDb();
   process.exit(0);

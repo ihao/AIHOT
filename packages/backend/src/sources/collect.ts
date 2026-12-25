@@ -307,11 +307,19 @@ async function store(source: Pick<SourceRow, "id" | "kind" | "participation_mode
 
 /**
  * Why a run failed. "budget": a full budget, not the source's failure. "provider": SocialData could not
- * get the data from X (socialdataServerError); it counts, but the account is read again at its usual pace,
+ * get the data from X (socialdataServerError); it counts, but the wait does not grow with each failure,
  * because waiting longer bought nothing: 2026-11-21..26, in 455 of the 456 waits over 90 minutes after such a
  * failure, other searches already worked meanwhile, and one shard went 21 hours unread. "source": anything else.
  */
 type FailureCause = "budget" | "provider" | "source";
+
+/**
+ * The shortest wait after a "provider" failure, also one that only cut a run short. The run already asked several times over; replayed on the
+ * 2026-12-20..22 outage, going again after ten minutes took the service to the edge of its daily budget,
+ * and running out stops every other use of it as well.
+ */
+const PROVIDER_RETRY_MINUTES = 30;
+const BUDGET_RETRY_MINUTES = 15;
 
 function failureCause(error: unknown): FailureCause {
   if (error instanceof BudgetExceededError) return "budget";
@@ -369,16 +377,17 @@ function unchangedHeartbeatMs(source: Pick<SourceRow, "interval_minutes" | "part
 
 /**
  * The end of a fetch run, on the run and on its source. Success marks the source healthy and due again
- * one interval later. A failure counts toward "failing" (5 in a row); the source's own failure waits longer
- * after each one, up to six hours, the provider's waits one interval; a full budget waits 15 minutes and
- * counts nothing. When `runId` is null (a deferred HTTP run), the settled row is inserted once directly.
+ * one interval later, or as long as a failure would wait when one cut the run short (`stoppedBy`). A failure counts toward "failing" (5 in a row); the source's own failure waits longer
+ * after each one, up to six hours, the provider's waits one interval, PROVIDER_RETRY_MINUTES at least; a
+ * full budget waits 15 minutes and counts nothing. When `runId` is null (a deferred HTTP run), the settled
+ * row is inserted once directly.
  */
 async function recordFetch(
   db: Db,
   sourceId: string,
   runId: number | null,
   run: { found: number; created: number; detail: object | null; startedAt?: Date; owner?: unknown }
-    & ({ cursor: Record<string, unknown> } | { error: string; cause: FailureCause }),
+    & ({ cursor: Record<string, unknown>; stoppedBy?: unknown } | { error: string; cause: FailureCause }),
 ): Promise<void> {
   const detail = run.detail ? db.json(run.detail as never) : null;
   if ("cursor" in run) {
@@ -392,10 +401,12 @@ async function recordFetch(
         detail = nullif(coalesce(detail,'{}'::jsonb) || coalesce(${detail}::jsonb,'{}'::jsonb),'{}'::jsonb) WHERE id = ${runId} AND status = 'running'`;
       if (!changed.count) return;
     }
+    const cause = run.stoppedBy ? failureCause(run.stoppedBy) : null;
+    const wait = cause === "budget" ? BUDGET_RETRY_MINUTES : cause === "provider" ? PROVIDER_RETRY_MINUTES : 0;
     await db`
       UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
         health = CASE WHEN enabled THEN 'ok' ELSE 'paused' END, cursor = ${db.json(run.cursor as never)}, updated_at = now(),
-        next_fetch_at = now() + make_interval(mins => interval_minutes)
+        next_fetch_at = now() + make_interval(mins => GREATEST(interval_minutes, ${wait}::int))
       WHERE id = ${sourceId}`;
     return;
   }
@@ -415,7 +426,7 @@ async function recordFetch(
       fail_count = CASE WHEN ${budget} THEN fail_count ELSE fail_count + 1 END,
       last_error = ${run.error},
       health = CASE WHEN NOT enabled THEN 'paused' WHEN ${budget} THEN health WHEN fail_count + 1 >= 5 THEN 'failing' ELSE 'degraded' END,
-      next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 WHEN ${run.cause === "provider"} THEN interval_minutes
+      next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN ${BUDGET_RETRY_MINUTES}::int WHEN ${run.cause === "provider"} THEN GREATEST(interval_minutes, ${PROVIDER_RETRY_MINUTES})
         ELSE GREATEST(interval_minutes, LEAST(interval_minutes * (fail_count + 2), 360)) END),
       updated_at = now()
     WHERE id = ${sourceId}`;
@@ -455,6 +466,8 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     if (unsupported.length) throw new FetchError(`unsupported config: ${unsupported.join(", ")}`);
     let candidates: CollectionCandidate[];
     let paidReceiptIds: number[] = [];
+    let readAt: number | null = null;
+    let stoppedBy: unknown = null;
     let learnedXUserId: string | null = null;
     let nextCursor: Record<string, unknown> = { ...(source.cursor ?? {}) };
     let detail: Record<string, unknown> | null = null;
@@ -492,6 +505,8 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
       // A search longer than one run keeps its position for the next runs (shown in the admin).
       if (x.backlog.length) nextCursor.xBacklog = x.backlog;
       else delete nextCursor.xBacklog;
+      readAt = x.readAt;
+      stoppedBy = x.stoppedBy;
       detail = { pages: x.pages, truncated: x.truncated, backlog: x.backlog.length, backlogPages: x.backlogPages, dropped: x.dropped };
     }
     found = candidates.length;
@@ -574,13 +589,13 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     }
 
     if (firstImport) nextCursor.initializedAt = new Date().toISOString();
-    nextCursor.lastOkAt = new Date().toISOString();
+    nextCursor.lastOkAt = new Date(readAt ?? Date.now()).toISOString();
     delete nextCursor.lastOkMature;
     const owner = runId === null ? await runOwner() : undefined;
     const flushedSkipped = skippedOkCounts.get(sourceId) ?? 0;
     const runDetail = flushedSkipped > 0 ? { ...(detail ?? {}), skippedOk: flushedSkipped } : detail;
     await sql.begin(async (tx) => {
-      await recordFetch(tx, sourceId, runId, { found, created, detail: runDetail, cursor: nextCursor, startedAt, owner });
+      await recordFetch(tx, sourceId, runId, { found, created, detail: runDetail, cursor: nextCursor, stoppedBy, startedAt, owner });
       if (learnedXUserId) {
         await tx`UPDATE sources SET config = jsonb_set(config, '{xUserId}', to_jsonb(${learnedXUserId}::text)) WHERE id = ${sourceId} AND config->>'xUserId' IS NULL`;
       }
@@ -700,13 +715,12 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
     // were regrouped, and each shard then bought its own copy of the same pages.
     // Prefer an active (non-dormant) member to hold unread shard backlog so daily dormancy never stalls active siblings.
     const keeper = members.find((m) => m.interval_minutes < 1440)?.id ?? members[0]!.id;
-    const finishedAt = Date.now();
     await sql.begin(async tx => {
       for (const m of members) {
         const { newest, learnedXUserId, ...count } = counts.get(m.id)!;
         const prevOk = Date.parse(String(m.cursor?.lastOkAt ?? ""));
         const keptAhead = windowEnd !== null && Number.isFinite(prevOk) && prevOk > windowEnd;
-        const coveredAt = windowEnd !== null ? (keptAhead ? prevOk : windowEnd) : finishedAt;
+        const coveredAt = windowEnd !== null ? (keptAhead ? prevOk : windowEnd) : read.readAt;
         const cursor: Record<string, unknown> = { ...m.cursor, lastTweetId: newest, lastOkAt: new Date(coveredAt).toISOString() };
         if (windowEnd !== null) {
           if (!keptAhead) cursor.lastOkMature = true;
@@ -715,7 +729,7 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
         }
         if (read.backlog.length && m.id === keeper) cursor.xBacklog = read.backlog;
         else delete cursor.xBacklog;
-        await recordFetch(tx, m.id, runs.get(m.id)!, { ...count, detail, cursor });
+        await recordFetch(tx, m.id, runs.get(m.id)!, { ...count, detail, cursor, stoppedBy: read.stoppedBy });
         if (learnedXUserId) {
           await tx`UPDATE sources SET config = jsonb_set(config, '{xUserId}', to_jsonb(${learnedXUserId}::text)) WHERE id = ${m.id} AND config->>'xUserId' IS NULL`;
         }
@@ -776,8 +790,11 @@ export async function scheduleDueSources(): Promise<{ enqueued: number; shards: 
   return { enqueued, shards: await scheduleXShards() };
 }
 
-/** Minutes between reads of a shard: editorial every half hour, unfiltered hot-signal hourly, filtered hot-signal every two hours. */
-const X_SHARD_MINUTES: Record<string, number> = { editorial: 30, hot_signal: 60 };
+/**
+ * Minutes between reads of a shard: editorial every ten minutes (scoring takes about a minute, so this wait
+ * decides how soon a post is up), unfiltered hot-signal hourly, filtered hot-signal every two hours.
+ */
+const X_SHARD_MINUTES: Record<string, number> = { editorial: 10, hot_signal: 60 };
 const FILTERED_HOT_SIGNAL_SHARD_MINUTES = 120;
 /** An account outside the news is read as often as its uses ask, hourly when none says. */
 const shardMinutes = (s: Pick<SourceRow, "participation_mode" | "uses"> & { tier?: string | null }) =>
@@ -789,15 +806,19 @@ const shardMinutes = (s: Pick<SourceRow, "participation_mode" | "uses"> & { tier
 const paidListing = sql`coalesce(config->>'url', '') LIKE ${JINA_URL_PATTERN}`;
 /** They are not looked at more than hourly: busy ones would outrun Jina's daily budget. */
 export const PAID_LISTING_FLOOR = 60;
-/** Sources older than 30 days with strictly zero non-backfill output converge to once-daily polling. */
+/** Daily polling for sources eligible for inactivity backoff. */
 export const DORMANT_30D_MINUTES = 1440;
 
-/**
- * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min, 14-day
- * backoff for quiet non-T1 sources, and once-daily 1440 min convergence for sources older than 30
- * days with strictly zero non-backfill articles and discoveries in the last 30 days).
- * hot_signal sources are allowed to be slower; the source's other uses may ask for it sooner while active.
- */
+/** Official publishers keep their channel's normal pace even between launches. Some official
+ * X accounts tracked by modules have no publisher role because they don't publish to the news. */
+function keepsReleasePace(s: Pick<SourceRow, "tier" | "kind" | "config" | "uses">): boolean {
+  if (s.tier === "T1") return true;
+  if (s.tier !== "T1_5") return false;
+  return s.config.publisherRole === "organization"
+    || (s.kind === "x_search" && s.config.publisherRole == null && s.uses.length > 0);
+}
+
+/** Daily: adapt to recent output. Eligible sources slow after 14 silent days and go daily after 30. */
 export async function adaptIntervals(): Promise<{ updated: number }> {
   const rows = await sql<Array<Pick<SourceRow, "id" | "tier" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number; dormant_14d: boolean; dormant_30d: boolean }>>`
     SELECT s.id, s.tier, s.participation_mode, s.uses, s.kind, s.config, s.cursor, ${paidListing} AS paid_listing,
@@ -814,14 +835,11 @@ export async function adaptIntervals(): Promise<{ updated: number }> {
   let updated = 0;
   for (const r of rows) {
     const perDay = Number(r.per_day);
-    // Free first-party (T1) editorial HTTP feeds/listings are polled every 10 minutes so official announcements
-    // surface promptly (conditional HTTP 304 keeps unchanged checks lightweight). Paid/X T1 editorial sources keep
-    // their normal 2h ceiling (never backed off to 4h). Other free editorial sites check at least hourly (backing
-    // off to 3h after 14 silent days); non-T1 editorial X and paid Jina listings stop at two hours (4h after 14
-    // silent days, hourly floor for Jina); hot signals wait up to 3h (6h after 14 silent days). Sources older
-    // than 30 days with strictly zero non-backfill output over the last 30 days stay at or converge to 1440m.
+    // Only direct first-party editorial feeds and listings use the fast HTTP cadence.
+    // X keeps its normal group pace and paid listings retain their cost floor.
     const firstPartyFast = r.tier === "T1" && r.participation_mode === "editorial" && r.kind !== "x_search" && !r.paid_listing;
-    const dormant = Boolean(r.dormant_14d) && !(r.tier === "T1" && r.participation_mode === "editorial");
+    const canBackOff = !keepsReleasePace(r);
+    const dormant = canBackOff && r.dormant_14d;
     const max = firstPartyFast
       ? 10
       : r.participation_mode === "hot_signal"
@@ -833,7 +851,7 @@ export async function adaptIntervals(): Promise<{ updated: number }> {
     // X accounts read by shard follow the shard's pace, whatever their own volume.
     const own = shardHandle(r) ? shardMinutes(r) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
     // Another use may want the source sooner, never later, and a paid listing still waits its hour.
-    const target = r.dormant_30d
+    const target = canBackOff && r.dormant_30d
       ? DORMANT_30D_MINUTES
       : Math.max(r.paid_listing ? PAID_LISTING_FLOOR : 1, Math.min(own, usePace(r.uses)));
     const res = await sql`UPDATE sources SET interval_minutes = ${target},
